@@ -720,6 +720,8 @@ impl AppServer {
                     // when the new bundle replaces the old one.
                     self.clear_cached_rsx();
                     server.send_reload_start().await;
+                    // The build status tells a tab that opens now to wait for the new bundle.
+                    server.start_build().await;
                 }
 
                 // Otherwise hotpatches go through patching system
@@ -771,6 +773,7 @@ impl AppServer {
                     }
                     self.clear_cached_rsx();
                     server.send_reload_start().await;
+                    server.start_build().await;
                 }
 
                 // `Disabled` is filtered out before reaching `handle_file_change`, so the only way
