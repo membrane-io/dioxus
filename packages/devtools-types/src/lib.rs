@@ -14,6 +14,10 @@ pub enum DevserverMsg {
     /// Starting a hotpatch
     HotPatchStart,
 
+    /// The hotpatch found no function that changed since the last patch. The app keeps the last
+    /// patch, and the devserver sends no patch.
+    HotPatchUnchanged,
+
     /// The devserver is starting a full rebuild.
     FullReloadStart,
 

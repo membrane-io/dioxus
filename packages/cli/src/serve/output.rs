@@ -433,6 +433,7 @@ impl Output {
             } => self.tick_animation = true,
             BuilderUpdate::BuildReady { .. } => self.tick_animation = false,
             BuilderUpdate::BuildFailed { .. } => self.tick_animation = false,
+            BuilderUpdate::NothingToPatch => self.tick_animation = false,
             _ => {}
         }
     }

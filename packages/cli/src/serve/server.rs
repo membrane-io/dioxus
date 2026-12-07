@@ -317,6 +317,12 @@ impl WebServer {
                 self.send_reload_failed(errors).await;
                 self.send_build_status().await;
             }
+            // The app runs the code of the source files. An earlier error does not apply now.
+            BuilderUpdate::NothingToPatch => {
+                self.send_devserver_message_to_all(DevserverMsg::HotPatchUnchanged)
+                    .await;
+                self.set_ready().await;
+            }
             BuilderUpdate::StdoutReceived { .. } => {}
             BuilderUpdate::StderrReceived { .. } => {}
             BuilderUpdate::ProcessExited { .. } => {}

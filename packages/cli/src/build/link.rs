@@ -55,7 +55,7 @@ impl std::fmt::Display for ReplayFailed {
 /// the fat build before the first patch. A cascade compiles the same functions again, so the
 /// fallback of the interface gate must not retry it.
 #[derive(Debug)]
-struct NothingToPatch;
+pub(crate) struct NothingToPatch;
 
 impl std::fmt::Display for NothingToPatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

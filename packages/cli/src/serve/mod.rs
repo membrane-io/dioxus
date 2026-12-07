@@ -224,6 +224,14 @@ pub(crate) async fn serve_all(args: ServeArgs, tracer: &TraceController) -> Resu
                             return Err(err);
                         }
                     }
+                    // The build is complete, so the file changes that arrived during the build
+                    // can start the next build.
+                    BuilderUpdate::NothingToPatch => {
+                        let pending = builder.take_pending_file_changes();
+                        if !pending.is_empty() {
+                            builder.handle_file_change(&pending, &mut devserver).await;
+                        }
+                    }
                     BuilderUpdate::BuildReady { bundle } => {
                         match bundle.mode {
                             BuildMode::Thin { ref cache, .. } => {

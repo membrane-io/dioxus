@@ -54,6 +54,10 @@ pub enum BuilderUpdate {
         err: Error,
     },
 
+    /// The thin build found no function that changed since the last patch. The app keeps the
+    /// last patch. This is not a failure.
+    NothingToPatch,
+
     /// A rustc invocation finished and its `.d` dep-info file has been parsed. The included
     /// `files` are the source/include targets rustc reported as inputs for that crate. The runner
     /// folds these into its filemap and watch set so edits to non-`.rs` includes (e.g. CSS pulled

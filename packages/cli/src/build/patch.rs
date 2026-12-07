@@ -888,6 +888,8 @@ fn analyze_patch_wasm(bytes: &[u8]) -> Result<PatchWasmAnalysis> {
     // (base offset, function indices) — resolved to names/signatures after the full pass.
     let mut elements: Vec<(i32, Vec<u32>)> = Vec::new();
     let mut func_names: HashMap<u32, String> = HashMap::new();
+    // The function imports come first in the function index space.
+    let mut func_import_count = 0u32;
 
     for payload in wasmparser::Parser::new(0).parse_all(bytes) {
         match payload? {
@@ -923,6 +925,7 @@ fn analyze_patch_wasm(bytes: &[u8]) -> Result<PatchWasmAnalysis> {
                     match import.ty {
                         wasmparser::TypeRef::Func(tyidx) => {
                             func_type_idx.push(tyidx);
+                            func_import_count += 1;
                             if import.module == "env" {
                                 env_func_imports.push((import.name.to_string(), tyidx));
                             }
@@ -1018,9 +1021,11 @@ fn analyze_patch_wasm(bytes: &[u8]) -> Result<PatchWasmAnalysis> {
         .max()
         .unwrap_or(0);
 
+    // A `wbg_cast` of the patch must call the `wbg_cast` of the base, and only the walrus path
+    // rewrites a function body.
     let needs_body_rewrite = func_names
-        .values()
-        .any(|n| n.contains("wasm_bindgen4__rt8wbg_cast") && !n.contains("breaks_if_inline"));
+        .iter()
+        .any(|(index, name)| *index >= func_import_count && name_is_wbg_cast_symbol(name));
 
     Ok(PatchWasmAnalysis {
         got_func,
@@ -1438,6 +1443,48 @@ fn create_wasm_jump_table_walrus(
             _ => None,
         })
         .context("Missing ifunc table")?;
+    // Rewrite the wbg_cast functions to call the indirect functions from the original module.
+    // This is necessary because wasm-bindgen uses these calls to perform dynamic type casting through
+    // the JS layer. If we don't rewrite these, they end up as calls to `breaks_if_inlined` functions
+    // which are no-ops and get rewritten by the wbindgen post-processing step.
+    //
+    // Here, we find the corresponding wbg_cast function in the old module by name and then rewrite
+    // the patch module's cast function to call the indirect function from the original module.
+    //
+    // See the wbg_cast implementation in wasm-bindgen for more details:
+    // <https://github.com/wasm-bindgen/wasm-bindgen/blob/f61a588f674304964a2062b2307edb304aed4d16/src/rt/mod.rs#L30>
+    let new_func_ids = new.funcs.iter().map(|f| f.id()).collect::<Vec<_>>();
+    let mut wbg_cast_named = 0usize;
+    let mut wbg_cast_rewritten = 0usize;
+    for func_id in new_func_ids {
+        let Some(name) = new.funcs.get(func_id).name.as_deref() else {
+            continue;
+        };
+
+        if name.contains("wbg_cast") {
+            wbg_cast_named += 1;
+        }
+
+        // An imported `wbg_cast` is the function of the base already.
+        let defined = matches!(new.funcs.get(func_id).kind, FunctionKind::Local(_));
+        if defined && name_is_wbg_cast_symbol(name) {
+            let name = name.to_string();
+            let old_idx = name_to_ifunc_old
+                    .get(&name)
+                    .copied()
+                    .ok_or_else(|| anyhow::anyhow!("Could not find matching wbg_cast function for [{name}] - must generate new JS bindings."))?;
+
+            convert_func_to_ifunc_call(&mut new, ifunc_table_initializer, func_id, old_idx, name);
+            wbg_cast_rewritten += 1;
+        }
+    }
+
+    // Only `wbg_cast<X>` calls `breaks_if_inlined<X>`, and wasm-bindgen removes
+    // `breaks_if_inlined` from the base. The rewrite above replaced the body of each `wbg_cast`
+    // of the patch, so a `breaks_if_inlined` import that no function calls now needs no function
+    // of the base.
+    let called_imports = called_functions(&new);
+
     let mut unresolved: Vec<String> = Vec::new();
     for env_func_import in env_funcs {
         let import = new.imports.get(env_func_import);
@@ -1464,7 +1511,9 @@ fn create_wasm_jump_table_walrus(
             continue;
         }
 
-        if name_is_bindgen_symbol(&name) {
+        if name_is_bindgen_symbol(&name)
+            || (name.contains("breaks_if_inlined") && !called_imports.contains(&func_id))
+        {
             new.imports.delete(env_func_import);
             convert_func_to_ifunc_call(&mut new, ifunc_table_initializer, func_id, 0, name);
             continue;
@@ -1491,40 +1540,6 @@ fn create_wasm_jump_table_walrus(
             let name = import.name.as_str().to_string();
             new.imports.delete(import_id);
             convert_func_to_ifunc_call(&mut new, ifunc_table_initializer, func_id, 0, name);
-        }
-    }
-
-    // Rewrite the wbg_cast functions to call the indirect functions from the original module.
-    // This is necessary because wasm-bindgen uses these calls to perform dynamic type casting through
-    // the JS layer. If we don't rewrite these, they end up as calls to `breaks_if_inlined` functions
-    // which are no-ops and get rewritten by the wbindgen post-processing step.
-    //
-    // Here, we find the corresponding wbg_cast function in the old module by name and then rewrite
-    // the patch module's cast function to call the indirect function from the original module.
-    //
-    // See the wbg_cast implementation in wasm-bindgen for more details:
-    // <https://github.com/wasm-bindgen/wasm-bindgen/blob/f61a588f674304964a2062b2307edb304aed4d16/src/rt/mod.rs#L30>
-    let new_func_ids = new.funcs.iter().map(|f| f.id()).collect::<Vec<_>>();
-    let mut wbg_cast_named = 0usize;
-    let mut wbg_cast_rewritten = 0usize;
-    for func_id in new_func_ids {
-        let Some(name) = new.funcs.get(func_id).name.as_deref() else {
-            continue;
-        };
-
-        if name.contains("wbg_cast") {
-            wbg_cast_named += 1;
-        }
-
-        if name_is_wbg_cast_symbol(name) {
-            let name = name.to_string();
-            let old_idx = name_to_ifunc_old
-                    .get(&name)
-                    .copied()
-                    .ok_or_else(|| anyhow::anyhow!("Could not find matching wbg_cast function for [{name}] - must generate new JS bindings."))?;
-
-            convert_func_to_ifunc_call(&mut new, ifunc_table_initializer, func_id, old_idx, name);
-            wbg_cast_rewritten += 1;
         }
     }
 
@@ -2147,6 +2162,29 @@ pub fn read_patch_contents(bytes: &[u8]) -> Result<PatchContents> {
 
 /// The direct callers and the direct callees of every function of `module`, by wasm function
 /// index. `ids` maps a wasm function index to its walrus id.
+/// The functions that a `call` instruction of a local function of `module` names.
+fn called_functions(module: &Module) -> HashSet<FunctionId> {
+    struct Calls<'a> {
+        callees: &'a mut HashSet<FunctionId>,
+    }
+    impl<'a, 'b> walrus::ir::Visitor<'a> for Calls<'b> {
+        fn visit_instr(&mut self, instr: &'a walrus::ir::Instr, _loc: &'a walrus::ir::InstrLocId) {
+            if let walrus::ir::Instr::Call(call) = instr {
+                self.callees.insert(call.func);
+            }
+        }
+    }
+
+    let mut callees = HashSet::new();
+    for (_, local) in module.funcs.iter_local() {
+        let mut calls = Calls {
+            callees: &mut callees,
+        };
+        walrus::ir::dfs_in_order(&mut calls, local, local.entry_block());
+    }
+    callees
+}
+
 fn collect_direct_calls(module: &Module, ids: &[FunctionId]) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
     struct Calls {
         callees: Vec<FunctionId>,

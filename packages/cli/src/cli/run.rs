@@ -161,6 +161,7 @@ impl RunArgs {
                         }
                         BuilderUpdate::ProfilePhase { .. } => {}
                         BuilderUpdate::DepInfoDiscovered { .. } => {}
+                        BuilderUpdate::NothingToPatch => {}
                     }
                 }
                 ServeUpdate::Exit { .. } => break,

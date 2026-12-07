@@ -232,6 +232,7 @@ impl AppBuilder {
                 self.build_task = tokio::task::spawn(std::future::pending());
                 match bundle {
                     Ok(Ok(bundle)) => BuilderUpdate::BuildReady { bundle },
+                    Ok(Err(err)) if err.downcast_ref::<super::link::NothingToPatch>().is_some() => BuilderUpdate::NothingToPatch,
                     Ok(Err(err)) => BuilderUpdate::BuildFailed { err },
                     Err(err) => BuilderUpdate::BuildFailed { err: anyhow::anyhow!("Build panicked! {err:#?}") },
                 }
@@ -389,6 +390,12 @@ impl AppBuilder {
                 tracing::error!("Build failed: {}", err);
                 tracing::debug!("Setting builder to failed state");
                 self.stage = BuildStage::Failed;
+            }
+            BuilderUpdate::NothingToPatch => {
+                tracing::info!("No function changed since the last patch. The app keeps the last patch.");
+                // The app runs the code of the source files, so the build is complete.
+                self.stage = BuildStage::Success;
+                self.bundle_end = Some(SystemTime::now());
             }
             BuilderUpdate::ProfilePhase { profile } => {
                 // Collapse consecutive entries with the same label so e.g. per-crate "Compiling"
@@ -668,6 +675,10 @@ impl AppBuilder {
                     }
 
                     return Err(err);
+                }
+                // Only a thin build of `dx serve` can find nothing to patch.
+                BuilderUpdate::NothingToPatch => {
+                    return Err(anyhow::anyhow!(super::link::NothingToPatch));
                 }
                 BuilderUpdate::ProfilePhase { .. } => {}
                 BuilderUpdate::DepInfoDiscovered { .. } => {}
