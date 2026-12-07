@@ -17,7 +17,14 @@ fn main() {
         emit_rerun(&git_dir.join("HEAD"));
         emit_rerun(&git_dir.join("packed-refs"));
         if let Some(target) = head_ref_target(git_dir) {
-            emit_rerun(&git_dir.join(target));
+            let loose_ref = git_dir.join(target);
+            if loose_ref.exists() {
+                emit_rerun(&loose_ref);
+            } else if let Some(parent) = loose_ref.parent() {
+                // The ref is only in packed-refs. Git creates the loose file in this directory
+                // at the next commit, and that changes the directory.
+                emit_rerun(parent);
+            }
         }
     }
     emit_rerun(&manifest_dir.join(".cargo_vcs_info.json"));
@@ -41,8 +48,13 @@ fn env_nonempty(key: &str) -> Option<String> {
     env::var(key).ok().filter(|s| !s.trim().is_empty())
 }
 
+/// Cargo considers a `rerun-if-changed` path that does not exist as changed at each build. That
+/// runs the build script and compiles the crate again at each `cargo build`, so this function
+/// skips a path that does not exist.
 fn emit_rerun(path: &Path) {
-    println!("cargo:rerun-if-changed={}", path.display());
+    if path.exists() {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
 }
 
 /// Walk up from `start` looking for `.git`. Handles the file form used by
