@@ -14,6 +14,15 @@ pub enum DevserverMsg {
     /// Starting a hotpatch
     HotPatchStart,
 
+    /// The hotpatch found no function that changed since the last patch. The app keeps the last
+    /// patch, and the devserver sends no patch.
+    HotPatchUnchanged,
+
+    /// The devserver will start a full rebuild after `delay_ms` without file changes. Each file
+    /// change before the start makes the devserver send this message again with a new delay.
+    /// `reason` tells why the edit cannot get to the app as a patch.
+    FullRebuildScheduled { reason: String, delay_ms: u64 },
+
     /// The devserver is starting a full rebuild.
     FullReloadStart,
 
@@ -40,6 +49,9 @@ pub enum ClientMsg {
     /// Ask the devserver to do a full rebuild — equivalent to pressing `r` in the TUI.
     /// Useful when a hot-patch leaves the running app in an unrecoverable state.
     FullRebuild,
+    /// The client received a patch that builds on a patch that it did not apply. The
+    /// devserver sends the patches of the session again, to this client only.
+    MissedPatch,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]

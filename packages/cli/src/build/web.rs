@@ -100,11 +100,26 @@ impl BuildRequest {
         _ = std::fs::remove_dir_all(&bindgen_outdir);
         std::fs::create_dir_all(&bindgen_outdir)?;
 
+        // The DWARF sidecar is the linker output as it is, before any tool re-encodes the
+        // code. The copy comes first, because the hot-patch step below writes `exe` in place.
+        if self.dwarf_sidecar {
+            let sidecar = self.wasm_bindgen_sidecar_file();
+            tracing::debug!(dx_src = ?TraceSrc::Bundle, "Copying the linker output to the DWARF sidecar {}", sidecar.display());
+            let started = std::time::Instant::now();
+            std::fs::copy(exe, &sidecar)?;
+            tracing::debug!(dx_src = ?TraceSrc::Bundle, "Copied the DWARF sidecar in {:?}", started.elapsed());
+        }
+
         // Lift the internal functions to exports
         if ctx.mode == BuildMode::Fat {
+            let started = std::time::Instant::now();
             let unprocessed = std::fs::read(exe)?;
-            let all_exported_bytes = crate::build::prepare_wasm_base_module(&unprocessed)?;
+            let read = started.elapsed();
+            let all_exported_bytes =
+                crate::build::prepare_wasm_base_module(&unprocessed, !self.dwarf_sidecar)?;
+            let prepared = started.elapsed();
             std::fs::write(exe, all_exported_bytes)?;
+            tracing::debug!(dx_src = ?TraceSrc::Bundle, "Prepared the base module: read {read:?}, prepare {:?}, write {:?}", prepared - read, started.elapsed() - prepared);
         }
 
         // Prepare our configuration
@@ -113,14 +128,18 @@ impl BuildRequest {
         //
         // We leave demangling to false since it's faster and these tools seem to prefer the raw symbols.
         // todo(jon): investigate if the chrome extension needs them demangled or demangles them automatically.
-        let keep_debug = self.config.web.wasm_opt.debug
-            || self.debug_symbols
-            || self.wasm_split
-            || !self.release
-            || ctx.mode == BuildMode::Fat;
+        // With a DWARF sidecar, the shipped module carries no DWARF, and it must keep the
+        // `name` section: the code map pairs the functions of both files by symbol.
+        let keep_debug = !self.dwarf_sidecar
+            && (self.config.web.wasm_opt.debug
+                || self.debug_symbols
+                || self.wasm_split
+                || !self.release
+                || ctx.mode == BuildMode::Fat);
         let keep_names = self.config.web.wasm_opt.keep_names
             || self.keep_names
             || self.wasm_split
+            || self.dwarf_sidecar
             || ctx.mode == BuildMode::Fat;
         let demangle = false;
         let wasm_opt_options = WasmOptConfig {
@@ -265,11 +284,12 @@ impl BuildRequest {
         // populate the cache from the linker metadata. wasm-opt already strips these
         // for release / wasm_split paths, so skip there.
         if matches!(ctx.mode, BuildMode::Fat) && !should_bundle_split && !self.release {
+            let started = std::time::Instant::now();
             let bytes = std::fs::read(&post_bindgen_wasm)?;
             let unstripped_path =
                 post_bindgen_wasm.with_extension(UNSTRIPPED_WASM_EXTENSION);
             std::fs::write(&unstripped_path, &bytes)?;
-            let stripped = crate::build::strip_linker_sidecars(&bytes, self.keep_wasm_names());
+            let stripped = crate::build::strip_linker_sidecars(&bytes, self.keep_wasm_names(), false);
             tracing::debug!(
                 dx_src = ?TraceSrc::Bundle,
                 "stripped linker sidecars from served wasm: {} -> {} bytes",
@@ -277,6 +297,7 @@ impl BuildRequest {
                 stripped.len()
             );
             std::fs::write(&post_bindgen_wasm, stripped)?;
+            tracing::debug!(dx_src = ?TraceSrc::Bundle, "Wrote the unstripped and the stripped wasm in {:?}", started.elapsed());
         }
 
         if self.should_bundle_to_asset() {
@@ -321,8 +342,15 @@ impl BuildRequest {
             r#"
 globalThis.__wasm_split_main_initSync = initSync;
 
+// A host page can fetch the wasm file before it imports this module, and it then
+// puts the response, or a promise of it, in `__dx_wasmSource`. `__wbg_init` accepts
+// a Response and still compiles the module as it streams. The host must check that
+// the bytes come from the link that runs now, because this file is written in place
+// on each link. Without that global, this module fetches the file itself.
+const __dx_wasmSource = globalThis.__dx_wasmSource ?? "/{}/{wasm_path}";
+
 // Actually perform the load
-__wbg_init({{module_or_path: "/{}/{wasm_path}"}}).then((wasm) => {{
+__wbg_init({{module_or_path: __dx_wasmSource}}).then((wasm) => {{
     // assign this module to be accessible globally
     globalThis.__dx_mainWasm = wasm;
     globalThis.__dx_mainInit = __wbg_init;
@@ -332,9 +360,33 @@ __wbg_init({{module_or_path: "/{}/{wasm_path}"}}).then((wasm) => {{
     if (wasm.__wbindgen_start == undefined) {{
         wasm.main();
     }}
-}});
+{attach_sidecar}}});
 "#,
             self.base_path_or_default(),
+            attach_sidecar = if self.dwarf_sidecar {
+                format!(
+                    r#"
+    // The module carries no DWARF. The sidecar holds it, and `wasmStackTrace` (the
+    // wasm-stack-trace library, when the page installed it) attaches it to the module,
+    // so that stack traces and the DWARF inspector read it. The fetch starts after the
+    // module runs, so it does not delay the start of the app.
+    if (globalThis.wasmStackTrace?.attachSidecar) {{
+        fetch("/{base}/wasm/{sidecar}")
+            .then((response) => response.arrayBuffer())
+            .then((bytes) => globalThis.wasmStackTrace.attachSidecar(wasmModule, bytes))
+            .catch((e) => console.warn("The DWARF sidecar did not load:", e));
+    }}
+"#,
+                    base = self.base_path_or_default(),
+                    sidecar = self
+                        .wasm_bindgen_sidecar_file()
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy(),
+                )
+            } else {
+                String::new()
+            },
         )?;
 
         Ok(())
@@ -622,6 +674,14 @@ __wbg_init({{module_or_path: "/{}/{wasm_path}"}}).then((wasm) => {{
             .with_extension("wasm")
     }
 
+    /// The DWARF sidecar next to the wasm-bindgen output: the linker output, kept as it is,
+    /// when the build runs with `--dwarf-sidecar`.
+    pub(crate) fn wasm_bindgen_sidecar_file(&self) -> PathBuf {
+        self.wasm_bindgen_out_dir()
+            .join(format!("{}_bg", self.executable_name()))
+            .with_extension("dwarf.wasm")
+    }
+
     /// Get the path where the unstripped (linker-sidecars intact) copy of the
     /// post-bindgen wasm is parked for `fill_caches` to consume on Fat builds.
     /// See `strip_linker_sidecars` for context.
@@ -641,5 +701,17 @@ __wbg_init({{module_or_path: "/{}/{wasm_path}"}}).then((wasm) => {{
         let canonical_path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
         canonical_path.starts_with(&canonical_static)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dev_templates_do_not_request_google_fonts() {
+        const DEV_INDEX: &str = include_str!("../../assets/web/dev.index.html");
+        const DEV_LOADING: &str = include_str!("../../assets/web/dev.loading.html");
+
+        assert!(!DEV_INDEX.contains("fonts.googleapis.com"));
+        assert!(!DEV_LOADING.contains("fonts.googleapis.com"));
     }
 }

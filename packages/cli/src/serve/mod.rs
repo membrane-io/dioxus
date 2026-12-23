@@ -1,11 +1,12 @@
 use crate::{
     AppBuilder, BuildId, BuildMode, BuilderUpdate, BundleFormat, Result, ServeArgs,
     TraceController,
-    build::PatchError,
+    build::{PatchError, PatchLinkFailed},
     styles::{GLOW_STYLE, LINK_STYLE},
 };
 
 mod ansi_buffer;
+mod auto_rebuild;
 mod output;
 mod proxy;
 mod proxy_ws;
@@ -97,7 +98,14 @@ pub(crate) async fn serve_all(args: ServeArgs, tracer: &TraceController) -> Resu
                     continue;
                 }
 
+                // The automatic rebuild that runs does not contain this change. dx stops it
+                // and schedules it again.
+                builder.interrupt_auto_rebuild(&mut devserver).await;
                 builder.handle_file_change(&files, &mut devserver).await;
+            }
+
+            ServeUpdate::AutoRebuildDue => {
+                builder.start_auto_rebuild(&mut devserver).await;
             }
 
             ServeUpdate::RequestRebuild => {
@@ -118,14 +126,14 @@ pub(crate) async fn serve_all(args: ServeArgs, tracer: &TraceController) -> Resu
                 aslr_reference,
                 pid,
             } => {
-                devserver
-                    .send_hotreload_to_new(builder.applied_hot_reload_changes(BuildId::PRIMARY))
-                    .await;
+                for msg in builder.applied_hot_reload_changes(BuildId::PRIMARY) {
+                    devserver.send_hotreload_to_new(msg).await;
+                }
 
                 if builder.server.is_some() {
-                    devserver
-                        .send_hotreload_to_new(builder.applied_hot_reload_changes(BuildId::SECONDARY))
-                        .await;
+                    for msg in builder.applied_hot_reload_changes(BuildId::SECONDARY) {
+                        devserver.send_hotreload_to_new(msg).await;
+                    }
                 }
 
                 builder.client_connected(id, aslr_reference, pid).await;
@@ -133,16 +141,45 @@ pub(crate) async fn serve_all(args: ServeArgs, tracer: &TraceController) -> Resu
 
             // Received a message from the devtools server - currently we only use this for
             // logging, so we just forward it the tui
-            ServeUpdate::WsMessage { msg, bundle } => {
-                if let axum::extract::ws::Message::Text(text) = &msg
-                    && let Ok(dioxus_devtools_types::ClientMsg::FullRebuild) =
-                        serde_json::from_str::<dioxus_devtools_types::ClientMsg>(text.as_str())
-                {
-                    tracing::info!("Full rebuild: triggered by client");
-                    builder.full_rebuild().await;
-                    devserver.send_reload_start().await;
-                    devserver.start_build().await;
-                    continue;
+            ServeUpdate::WsMessage {
+                msg,
+                bundle,
+                socket,
+            } => {
+                let client_msg = match &msg {
+                    axum::extract::ws::Message::Text(text) => {
+                        serde_json::from_str::<dioxus_devtools_types::ClientMsg>(text.as_str()).ok()
+                    }
+                    _ => None,
+                };
+                match client_msg {
+                    Some(dioxus_devtools_types::ClientMsg::FullRebuild) => {
+                        tracing::info!("Full rebuild: triggered by client");
+                        builder.full_rebuild().await;
+                        devserver.send_reload_start().await;
+                        devserver.start_build().await;
+                        continue;
+                    }
+                    // The client skips each patch that it applied already, so the whole chain
+                    // gives it the patches that it missed.
+                    Some(dioxus_devtools_types::ClientMsg::MissedPatch) => {
+                        let messages =
+                            builder.applied_hot_reload_changes(devserver.socket_build(socket));
+                        tracing::info!(
+                            "A client missed a patch. dx sends it the {} patches of the session again",
+                            messages
+                                .iter()
+                                .filter(|msg| msg.jump_table.is_some())
+                                .count()
+                        );
+                        for msg in messages {
+                            if !devserver.send_hotreload_to(socket, msg).await {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    _ => {}
                 }
 
                 screen.push_ws_message(bundle, &msg);
@@ -194,6 +231,29 @@ pub(crate) async fn serve_all(args: ServeArgs, tracer: &TraceController) -> Resu
                         if exit_on_error {
                             return Err(err);
                         }
+
+                        if id == BuildId::PRIMARY {
+                            builder.auto_rebuild.finished();
+                            // rustc accepted the edit, but the patch system failed after it. A
+                            // full rebuild applies the edit.
+                            if err.downcast_ref::<PatchLinkFailed>().is_some() {
+                                builder
+                                    .schedule_auto_rebuild(
+                                        "the thin build failed after rustc accepted the code"
+                                            .to_string(),
+                                        &mut devserver,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                    // The build is complete, so the file changes that arrived during the build
+                    // can start the next build.
+                    BuilderUpdate::NothingToPatch => {
+                        let pending = builder.take_pending_file_changes();
+                        if !pending.is_empty() {
+                            builder.handle_file_change(&pending, &mut devserver).await;
+                        }
                     }
                     BuilderUpdate::BuildReady { bundle } => {
                         match bundle.mode {
@@ -201,17 +261,49 @@ pub(crate) async fn serve_all(args: ServeArgs, tracer: &TraceController) -> Resu
                                 if let Err(err) =
                                     builder.hotpatch(&bundle, id, cache, &mut devserver).await
                                 {
-                                    tracing::error!("Failed to hot-patch app: {err}");
+                                    // Name the files of this patch, so the user knows which edit
+                                    // the patch engine refused.
+                                    let changed = match &bundle.mode {
+                                        BuildMode::Thin { changed_files, .. } => changed_files
+                                            .iter()
+                                            .map(|f| {
+                                                f.strip_prefix(
+                                                    builder.client().build.workspace_dir(),
+                                                )
+                                                .unwrap_or(f)
+                                                .display()
+                                                .to_string()
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join(", "),
+                                        _ => String::new(),
+                                    };
 
-                                    if let Some(_patching) = err.downcast_ref::<PatchError>() {
-                                        tracing::info!("Starting full rebuild: {err}");
-                                        builder.full_rebuild().await;
-                                        devserver.send_reload_start().await;
-                                        devserver.start_build().await;
-                                    }
+                                    tracing::error!(
+                                        "{ERROR_STYLE}Hot-patch failed{ERROR_STYLE:#} for [{changed}]: {}",
+                                        crate::error::log_stacktrace(&err, 0),
+                                        ERROR_STYLE = crate::styles::ERROR_STYLE,
+                                    );
+
+                                    let reason = match err.downcast_ref::<PatchError>() {
+                                        Some(patch_err) => {
+                                            format!("the patch engine reported: {patch_err}")
+                                        }
+                                        None => format!("the patch step failed: {err:#}"),
+                                    };
+                                    builder.schedule_auto_rebuild(reason, &mut devserver).await;
                                 }
                             }
                             BuildMode::Base | BuildMode::Fat => {
+                                // The new bundle replaces the bundle that the devserver serves.
+                                // Drop the patches and the templates of the previous binary before
+                                // any client can connect, because the new binary cannot accept
+                                // them.
+                                builder.commit_rebuilt_artifact(id);
+                                if id == BuildId::PRIMARY {
+                                    builder.auto_rebuild.finished();
+                                }
+
                                 _ = builder
                                     .open(&bundle, &mut devserver)
                                     .await
@@ -304,6 +396,19 @@ pub(crate) async fn serve_all(args: ServeArgs, tracer: &TraceController) -> Resu
                     "changing hotreload mode: {} -> {}",
                     style(prev),
                     style(next),
+                );
+            }
+
+            ServeUpdate::ToggleSkipDependents => {
+                builder.skip_dependents = !builder.skip_dependents;
+                tracing::info!(
+                    "Skip dependents is now {}. {}",
+                    if builder.skip_dependents { "on" } else { "off" },
+                    if builder.skip_dependents {
+                        "A body-only edit replays only its own crate."
+                    } else {
+                        "Every edit replays the changed crate and all of its dependents."
+                    }
                 );
             }
 

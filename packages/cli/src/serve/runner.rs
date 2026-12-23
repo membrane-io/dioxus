@@ -1,7 +1,7 @@
-use super::{AppBuilder, ServeUpdate, WebServer};
+use super::{AppBuilder, ServeUpdate, WebServer, auto_rebuild::AutoRebuild};
 use crate::{
     BuildArtifacts, BuildId, BuildMode, BuildTargets, BuilderUpdate, BundleFormat,
-    HotpatchModuleCache, Result, ServeArgs, TailwindCli, TraceSrc, Workspace,
+    HotpatchModuleCache, InterfaceChange, Result, ServeArgs, TailwindCli, TraceSrc, Workspace,
     platform_override::CommandWithPlatformOverrides,
 };
 use anyhow::{Context, bail};
@@ -22,7 +22,7 @@ use notify::{
     event::{MetadataKind, ModifyKind},
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     net::{IpAddr, TcpListener},
     path::{Path, PathBuf},
     sync::Arc,
@@ -54,9 +54,19 @@ pub(crate) struct AppServer {
     // Tracked state related to open builds and hot reloading
     pub(crate) applied_client_hot_reload_message: HotReloadMsg,
     pub(crate) file_map: HashMap<PathBuf, CachedFile>,
+    /// The structs, the enums and the unions whose definition the edits changed since the last
+    /// patch that dx sent to the client, see `changed_layouts`. The next client patch carries
+    /// them in `JumpTable::layout_changes`.
+    pub(crate) layout_changes: BTreeSet<String>,
 
     // Resolved args related to how we go about processing the rebuilds and logging
     pub(crate) hotreload_mode: HotReloadMode,
+    /// When true, a body-only edit replays only its own crate. When false, every edit replays
+    /// the changed crate and all of its workspace dependents.
+    pub(crate) skip_dependents: bool,
+    /// When true, a background pass compiles the skipped dependents after each patch and
+    /// compares their objects. See `BuildRequest::verify_skipped_dependents`.
+    pub(crate) verify_skip_dependents: bool,
     pub(crate) interactive: bool,
     pub(crate) _force_sequential: bool,
     pub(crate) open_browser: bool,
@@ -82,6 +92,9 @@ pub(crate) struct AppServer {
 
     // File changes that arrived while a build was in progress, to be processed after build completes
     pub(crate) pending_file_changes: Vec<PathBuf>,
+
+    /// The full rebuild that dx starts by itself when an edit cannot get to the app as a patch.
+    pub(crate) auto_rebuild: AutoRebuild,
 
     // Field-aware snapshots of Cargo.toml / Dioxus.toml so we can diff edits against the last
     // known-good content rather than re-parsing from scratch each time. See
@@ -206,9 +219,12 @@ impl AppServer {
         // Create the runner
         let mut runner = Self {
             file_map: Default::default(),
+            layout_changes: Default::default(),
             applied_client_hot_reload_message: Default::default(),
             watch_fs,
             hotreload_mode,
+            skip_dependents: args.skip_dependents.unwrap_or(true),
+            verify_skip_dependents: args.verify_skip_dependents,
             client,
             server,
             open_browser,
@@ -230,6 +246,7 @@ impl AppServer {
             server_args,
             client_args,
             pending_file_changes: Vec::new(),
+            auto_rebuild: AutoRebuild::default(),
             cargo_toml_snapshots: HashMap::new(),
             dioxus_toml_snapshots: HashMap::new(),
             target_args: stored_target_args,
@@ -310,8 +327,17 @@ impl AppServer {
         let client_wait = client.wait();
         let server_wait = OptionFuture::from(server.map(|s| s.wait()));
         let watcher_wait = self.watcher_rx.next();
+        let auto_rebuild_due = self.auto_rebuild.due();
+        let auto_rebuild_wait = async move {
+            match auto_rebuild_due {
+                Some(due) => tokio::time::sleep_until(due).await,
+                None => std::future::pending().await,
+            }
+        };
 
         tokio::select! {
+            _ = auto_rebuild_wait => ServeUpdate::AutoRebuildDue,
+
             // Wait for the client to finish
             client_update = client_wait => {
                 ServeUpdate::BuilderUpdate {
@@ -358,6 +384,19 @@ impl AppServer {
                         if let Ok(metadata) = std::fs::metadata(&path) {
                             if metadata.len() == 0 {
                                 continue;
+                            }
+                            // The suite reads this line to measure the latency of the file
+                            // watcher, from the write of the file to the event.
+                            if let Ok(age) = metadata
+                                .modified()
+                                .and_then(|modified| modified.elapsed().map_err(std::io::Error::other))
+                            {
+                                tracing::debug!(
+                                    dx_src = ?TraceSrc::Dev,
+                                    "File change: {} arrived {}ms after the write",
+                                    path.display(),
+                                    age.as_millis()
+                                );
                             }
                         }
 
@@ -413,7 +452,23 @@ impl AppServer {
         // when this is true.
         let mut needs_deep_rebuild = false;
 
-        // We attempt to hotreload rsx blocks without a full rebuild
+        // Files whose edit the interface gate classified as body-only or as additive. Their
+        // crate replays alone. Every other changed file counts as an interface change of its
+        // crate.
+        let mut body_only_files: HashSet<PathBuf> = HashSet::new();
+        let mut additive_files: HashSet<PathBuf> = HashSet::new();
+
+        // The crates outside the workspace that the edit changed. A thin build cannot compile
+        // them, so only a full rebuild applies the edit.
+        let mut non_workspace_edits: BTreeSet<String> = BTreeSet::new();
+
+        // We attempt to hotreload rsx blocks without a full rebuild.
+        //
+        // The loop visits every file of the batch, also after one file asks for a rust
+        // rebuild. Each rust file records its new content in the file map and gets its
+        // interface gate result. A file that the loop skips keeps its old content in the
+        // file map, so a later edit that restores that content looks like no change, and
+        // the gate compares a later edit against the wrong content.
         for path in files {
             // for various assets that might be linked in, we just try to hotreloading them forcefully
             // That is, unless they appear in an include! macro, in which case we need to a full rebuild....
@@ -501,7 +556,7 @@ impl AppServer {
                 let (Ok(old_file), Ok(new_file)) = (old_syn, new_syn) else {
                     if self.client.stage == BuildStage::Failed {
                         needs_rust_rebuild = true;
-                        break;
+                        continue;
                     }
                     tracing::debug!("Diff rsx returned not parseable");
                     continue;
@@ -509,19 +564,43 @@ impl AppServer {
 
                 // Update the most recent version of the file, so when we force a rebuild, we keep operating on the most recent version
                 cached_file.most_recent = Some(new_contents);
+                self.layout_changes
+                    .extend(crate::build::changed_layouts(&old_file, &new_file));
+
+                // A module in another file can call a private function of this file. The gate
+                // needs the names in those files to treat such a function as local.
+                let child_names = crate::build::names_in_child_modules(path, &new_file);
+                match crate::build::interface_change_in(&old_file, &new_file, child_names.as_ref())
+                {
+                    InterfaceChange::Same => {
+                        body_only_files.insert(path.clone());
+                    }
+                    InterfaceChange::Additive(items) => {
+                        body_only_files.insert(path.clone());
+                        additive_files.insert(path.clone());
+                        tracing::info!(
+                            dx_src = ?TraceSrc::Dev,
+                            "Additive change in {}: {items}. The crate replays alone, and a \
+                             dependent that uses a new item replays with the cascade on its \
+                             first error.",
+                            local_path.display()
+                        );
+                    }
+                    InterfaceChange::Changed(reason) => tracing::info!(
+                        dx_src = ?TraceSrc::Dev,
+                        "Interface change in {}: {reason}. The dependents of its crate replay too.",
+                        local_path.display()
+                    ),
+                }
 
                 // This assumes the two files are structured similarly. If they're not, we can't diff them
                 let Some(changed_rsx) = dioxus_rsx_hotreload::diff_rsx(&new_file, &old_file) else {
                     if let Some(krate) = &non_workspace_crate {
-                        tracing::info!(
-                            dx_src = ?TraceSrc::Dev,
-                            "Skipping hotpatch: change in non-workspace crate '{krate}' can't be patched — run a full rebuild to apply it ({})",
-                            local_path.display()
-                        );
+                        non_workspace_edits.insert(krate.clone());
                         continue;
                     }
                     needs_rust_rebuild = true;
-                    break;
+                    continue;
                 };
 
                 for ChangedRsx { old, new } in changed_rsx {
@@ -542,29 +621,25 @@ impl AppServer {
 
                     // Returns a list of templates that are hotreloadable
                     let results = HotReloadResult::new::<HtmlCtx>(
-                        &old_call_body.body,
-                        &new_call_body.body,
+                        old_call_body.body(),
+                        new_call_body.body(),
                         file_name.clone(),
                     );
 
                     // If no result is returned, we can't hotreload this file and need to keep the old file
                     let Some(results) = results else {
                         if let Some(krate) = &non_workspace_crate {
-                            tracing::info!(
-                                dx_src = ?TraceSrc::Dev,
-                                "Skipping hotpatch: change in non-workspace crate '{krate}' can't be patched — run a full rebuild to apply it ({})",
-                                local_path.display()
-                            );
+                            non_workspace_edits.insert(krate.clone());
                             break;
                         }
                         needs_rust_rebuild = true;
-                        break;
+                        continue;
                     };
 
                     // Only send down templates that have roots, and ideally ones that have changed
                     // todo(jon): maybe cache these and don't send them down if they're the same
                     for (index, template) in results.templates {
-                        if template.roots.is_empty() {
+                        if template.root_count() == 0 {
                             continue;
                         }
 
@@ -593,7 +668,7 @@ impl AppServer {
                     // Check if the path is directly in depinfo
                     if artifacts.depinfo.files.contains(path) {
                         needs_rust_rebuild = true;
-                        break;
+                        continue;
                     }
                     // Also check if the path is under a directory that's in depinfo
                     // (for directories added via cargo:rerun-if-changed=dir)
@@ -613,6 +688,21 @@ impl AppServer {
         // If the client is in a failed state, any changes to rsx should trigger a rebuild/hotpatch
         if self.client.stage == BuildStage::Failed && !templates.is_empty() {
             needs_rust_rebuild = true
+        }
+
+        if !non_workspace_edits.is_empty() {
+            let crates = non_workspace_edits
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.schedule_auto_rebuild(
+                format!(
+                    "the edit changes {crates}, which is not a workspace crate. A patch cannot contain it"
+                ),
+                server,
+            )
+            .await;
+            return;
         }
 
         // todo - we need to distinguish between hotpatchable rebuilds and true full rebuilds.
@@ -635,40 +725,88 @@ impl AppServer {
                 }
             }
 
+            // The scheduled full rebuild compiles this edit too. Each edit moves its start to the
+            // end of a new quiet period.
+            if let Some(reason) = self.auto_rebuild.pending_reason() {
+                let reason = reason.to_string();
+                self.schedule_auto_rebuild(reason, server).await;
+                return;
+            }
+
             match self.hotreload_mode {
                 // In hotpatch, we can only issue patches if the original build completed.
                 // `force_full_rebuild` is set when a Cargo.toml / Dioxus.toml change rewires the
                 // dependency graph or build inputs — patch_rebuild can't handle that, so we go
                 // through the fat-rebuild path even when patches are otherwise available.
+                // The full rebuild keeps the catch-up state (the patches and the applied
+                // hot-reload message) until the new bundle lands. See `full_rebuild`.
                 HotReloadMode::Hotpatch
                     if needs_deep_rebuild || !self.has_hotpatchable_builds() =>
                 {
-                    self.client.start_rebuild(BuildMode::Fat, BuildId::PRIMARY);
-                    if let Some(server) = self.server.as_mut() {
-                        server.start_rebuild(BuildMode::Fat, BuildId::SECONDARY);
-                    }
-                    self.clear_hot_reload_changes();
-                    self.clear_cached_rsx();
-                    if needs_deep_rebuild {
-                        self.clear_patches();
-                    }
-                    server.send_reload_start().await;
+                    let reason = if needs_deep_rebuild {
+                        "the edit changes Cargo.toml or Dioxus.toml"
+                    } else if self.client.stage == BuildStage::Failed {
+                        "the last full build failed, so dx has no base build to patch"
+                    } else {
+                        "dx has no base build to patch"
+                    };
+                    self.schedule_auto_rebuild(reason.to_string(), server).await;
+                }
+
+                // A patch cannot change the layout of a type: the data that the app made before
+                // the patch keeps the old layout, and the patched code reads it with the new
+                // layout.
+                HotReloadMode::Hotpatch if !self.layout_changes.is_empty() => {
+                    let types = self
+                        .layout_changes
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.schedule_auto_rebuild(
+                        format!("the edit changes the layout of {types}"),
+                        server,
+                    )
+                    .await;
                 }
 
                 // Otherwise hotpatches go through patching system
                 HotReloadMode::Hotpatch => {
                     let changed_crates = self.order_changed_crates(files);
+                    // With `skip_dependents` off, every edit counts as an interface change, so
+                    // the builder replays the full dependent cascade.
+                    let interface_changed_crates: HashSet<String> = files
+                        .iter()
+                        .filter(|file| !self.skip_dependents || !body_only_files.contains(*file))
+                        .filter_map(|file| self.file_to_workspace_crate(file))
+                        .collect();
+                    let additive_changed_crates: HashSet<String> = additive_files
+                        .iter()
+                        .filter_map(|file| self.file_to_workspace_crate(file))
+                        .collect();
 
                     self.client.patch_rebuild(
                         files.to_vec(),
                         changed_crates.clone(),
+                        interface_changed_crates.clone(),
+                        additive_changed_crates.clone(),
+                        self.verify_skip_dependents,
                         BuildId::PRIMARY,
                     );
 
                     if let Some(server) = self.server.as_mut() {
-                        server.patch_rebuild(files.to_vec(), changed_crates, BuildId::SECONDARY);
+                        server.patch_rebuild(
+                            files.to_vec(),
+                            changed_crates,
+                            interface_changed_crates,
+                            additive_changed_crates,
+                            self.verify_skip_dependents,
+                            BuildId::SECONDARY,
+                        );
                     }
-                    self.clear_hot_reload_changes();
+                    // The applied templates stay until the patch lands, for the same reason as
+                    // the fat path above: a tab that opens during the patch build gets the old
+                    // binary and needs the templates that the running tabs already applied.
                     self.clear_cached_rsx();
                     server.send_patch_start().await;
                 }
@@ -679,9 +817,9 @@ impl AppServer {
                     if let Some(server) = self.server.as_mut() {
                         server.start_rebuild(BuildMode::Base, BuildId::SECONDARY);
                     }
-                    self.clear_hot_reload_changes();
                     self.clear_cached_rsx();
                     server.send_reload_start().await;
+                    server.start_build().await;
                 }
 
                 // `Disabled` is filtered out before reaching `handle_file_change`, so the only way
@@ -881,6 +1019,7 @@ impl AppServer {
     /// Perform a full rebuild of the app, equivalent to `cargo rustc` from scratch with no incremental
     /// hot-patch engine integration.
     pub(crate) async fn full_rebuild(&mut self) {
+        self.auto_rebuild.cancel();
         let build_mode = self.initial_build_mode();
 
         self.client
@@ -889,9 +1028,85 @@ impl AppServer {
             s.start_rebuild(build_mode, BuildId::SECONDARY);
         }
 
-        self.clear_hot_reload_changes();
+        // The patches and the applied hot-reload message stay until the new bundle lands. See
+        // `commit_rebuilt_artifact`.
         self.clear_cached_rsx();
-        self.clear_patches();
+    }
+
+    /// Schedule an automatic full rebuild after a quiet period without file changes. If a rebuild
+    /// waits already, move its start to the end of a new quiet period.
+    pub(crate) async fn schedule_auto_rebuild(&mut self, reason: String, server: &mut WebServer) {
+        let (quiet, new) = self.auto_rebuild.schedule(reason);
+        let reason = self
+            .auto_rebuild
+            .pending_reason()
+            .unwrap_or_default()
+            .to_string();
+        if new {
+            tracing::info!(
+                dx_src = ?TraceSrc::Dev,
+                "Full rebuild in {}s: {reason}. dx starts the rebuild after {}s without file changes.",
+                quiet.as_secs(),
+                quiet.as_secs(),
+            );
+        } else {
+            tracing::debug!(
+                dx_src = ?TraceSrc::Dev,
+                "A file changed. The full rebuild starts {}s after the last change.",
+                quiet.as_secs()
+            );
+        }
+        server.send_rebuild_scheduled(reason, quiet).await;
+    }
+
+    /// Start the automatic full rebuild at the end of its quiet period.
+    pub(crate) async fn start_auto_rebuild(&mut self, server: &mut WebServer) {
+        let Some(reason) = self.auto_rebuild.take_pending() else {
+            return;
+        };
+        tracing::info!(dx_src = ?TraceSrc::Dev, "Full rebuild: {reason}");
+        self.full_rebuild().await;
+        self.auto_rebuild.set_running(reason);
+        server.send_reload_start().await;
+        server.start_build().await;
+    }
+
+    /// Stop the automatic full rebuild that runs, because a file changed. The rebuild starts
+    /// again after a quiet period that is two times longer than the last one. Does nothing when
+    /// no automatic rebuild runs.
+    pub(crate) async fn interrupt_auto_rebuild(&mut self, server: &mut WebServer) {
+        let Some(reason) = self.auto_rebuild.interrupt() else {
+            return;
+        };
+        self.client.abort_build();
+        if let Some(s) = self.server.as_mut() {
+            s.abort_build();
+        }
+        tracing::info!(
+            dx_src = ?TraceSrc::Dev,
+            "A file changed during the automatic full rebuild. dx stops the rebuild."
+        );
+        self.schedule_auto_rebuild(reason, server).await;
+    }
+
+    /// Drop the catch-up state that belongs to the binary that this build replaces.
+    ///
+    /// The devserver serves the previous bundle for the whole rebuild, and it replays the last
+    /// jump table and the applied templates to every client that connects
+    /// ([`Self::applied_hot_reload_changes`]). Both belong to that previous binary. The new bundle
+    /// contains the same changes, so the runner drops them here, at the moment the new bundle
+    /// replaces the old one on disk.
+    ///
+    /// The caller must call this before it opens the app, so that no client receives a jump table
+    /// that the new binary cannot accept.
+    pub(crate) fn commit_rebuilt_artifact(&mut self, id: BuildId) {
+        if id == BuildId::PRIMARY {
+            self.client.patches.clear();
+            self.layout_changes.clear();
+            self.clear_hot_reload_changes();
+        } else if let Some(server) = self.server.as_mut() {
+            server.patches.clear();
+        }
     }
 
     pub(crate) async fn hotpatch(
@@ -906,7 +1121,7 @@ impl AppServer {
             .duration_since(bundle.time_start)
             .unwrap_or_default();
 
-        let jump_table = match id {
+        let mut jump_table = match id {
             BuildId::PRIMARY => self.client.hotpatch(bundle, cache).await,
             BuildId::SECONDARY => {
                 self.server
@@ -918,7 +1133,25 @@ impl AppServer {
             _ => bail!("Invalid build id"),
         }?;
 
+        // The jump table that the builder keeps goes to each new client, so it gets the
+        // layout changes too.
+        if id == BuildId::PRIMARY && !self.layout_changes.is_empty() {
+            let layout_changes: Vec<String> =
+                std::mem::take(&mut self.layout_changes).into_iter().collect();
+            tracing::warn!(
+                "The patch changes the layout of {}. The data that the app made before the patch keeps the old layout, and the patched code reads it with the new layout. If the app fails, press `r` for a full rebuild.",
+                layout_changes.join(", ")
+            );
+            if let Some(stored) = self.client.patches.last_mut() {
+                stored.layout_changes = layout_changes.clone();
+            }
+            jump_table.layout_changes = layout_changes;
+        }
+
         if id == BuildId::PRIMARY {
+            // The patch contains the templates that the runner replayed until now, so a new client
+            // must not receive them a second time. The jump table replaces them.
+            self.clear_hot_reload_changes();
             self.applied_client_hot_reload_message.jump_table = self.client.patches.last().cloned();
         }
 
@@ -981,37 +1214,51 @@ impl AppServer {
     }
 
     /// Get any hot reload changes that have been applied since the last full rebuild
-    pub(crate) fn applied_hot_reload_changes(&mut self, build: BuildId) -> HotReloadMsg {
-        let mut msg = self.applied_client_hot_reload_message.clone();
-
+    /// The messages that bring a new client to the state of the running app. The first message
+    /// holds the template and asset changes. A patch that builds on the last patch needs the
+    /// earlier patches too, see `JumpTable::builds_on`. So the messages hold each patch from the
+    /// last self-contained patch to the newest patch, in order, one patch in each message.
+    pub(crate) fn applied_hot_reload_changes(&mut self, build: BuildId) -> Vec<HotReloadMsg> {
+        let mut first = self.applied_client_hot_reload_message.clone();
+        let patches = if build == BuildId::PRIMARY {
+            &self.client.patches
+        } else if let Some(server) = self.server.as_ref() {
+            &server.patches
+        } else {
+            return vec![first];
+        };
+        let start = patches
+            .iter()
+            .rposition(|patch| patch.builds_on.is_none())
+            .unwrap_or(0);
+        let mut chain: Vec<subsecond_types::JumpTable> = patches[start..].to_vec();
         if build == BuildId::PRIMARY {
-            msg.jump_table = self.client.patches.last().cloned();
-            msg.for_build_id = Some(BuildId::PRIMARY.0 as _);
-            if let Some(lib) = msg.jump_table.as_mut() {
-                lib.lib = PathBuf::from("/").join(lib.lib.clone());
+            for table in &mut chain {
+                table.lib = PathBuf::from("/").join(table.lib.clone());
+                if let Some(sidecar) = table.dwarf_sidecar.as_mut() {
+                    *sidecar = PathBuf::from("/").join(sidecar.clone());
+                }
             }
         }
-
-        if build == BuildId::SECONDARY {
-            if let Some(server) = self.server.as_mut() {
-                msg.jump_table = server.patches.last().cloned();
-                msg.for_build_id = Some(BuildId::SECONDARY.0 as _);
-            }
-        }
-
-        msg
+        let for_build_id = Some(build.0 as _);
+        let mut chain = chain.into_iter();
+        first.jump_table = chain.next();
+        first.for_build_id = for_build_id;
+        let mut messages = vec![first];
+        messages.extend(chain.map(|table| HotReloadMsg {
+            jump_table: Some(table),
+            for_build_id,
+            ..Default::default()
+        }));
+        messages
     }
 
-    /// Clear the hot reload changes. This should be called any time a new build is starting
+    /// Clear the templates and the assets that the runner replays to a new client.
+    ///
+    /// Call this when a new binary contains those changes, not when a build starts. See
+    /// [`Self::commit_rebuilt_artifact`].
     pub(crate) fn clear_hot_reload_changes(&mut self) {
         self.applied_client_hot_reload_message = Default::default();
-    }
-
-    pub(crate) fn clear_patches(&mut self) {
-        self.client.patches.clear();
-        if let Some(server) = self.server.as_mut() {
-            server.patches.clear();
-        }
     }
 
     /// Returns a static label for the current hotreload mode (used by both the TUI and logs).
@@ -1401,7 +1648,7 @@ impl AppServer {
     /// Uses BFS from the tip crate through its workspace dependencies to find the path.
     /// If the changed crate IS the tip crate, returns just `[tip]`.
     fn workspace_dep_chain(&self, changed_crate: &str) -> Vec<String> {
-        let tip_name = self.client.build.main_target.replace('-', "_");
+        let tip_name = self.client.build.tip_package_name();
 
         // If the changed crate is the tip, no chain needed
         if changed_crate == tip_name {
@@ -1778,14 +2025,14 @@ impl AppServer {
         }
         self.workspace = new_workspace;
 
-        // Caches keyed off the old `BuildRequest` would now be wrong. The patch cache is for
-        // the previous fat binary's symbol table, the file_map RSX templates assume the old
-        // crate layout, and the applied hot-reload set should be re-empty so the freshly
-        // opened app starts from a clean slate.
-        self.clear_patches();
+        // Caches keyed off the old `BuildRequest` would now be wrong: the file_map RSX templates
+        // assume the old crate layout.
+        //
+        // The patches and the applied hot-reload message stay. They belong to the binary that the
+        // devserver still serves, and a client that connects during the rebuild needs them.
+        // `commit_rebuilt_artifact` drops them when the new bundle lands.
         self.clear_cached_rsx();
         self.file_map.clear();
-        self.applied_client_hot_reload_message = Default::default();
 
         // Tailwind input/output paths come from `application.tailwind_*` in `Dioxus.toml` —
         // restart the watcher so it picks up any change.

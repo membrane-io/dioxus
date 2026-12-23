@@ -25,7 +25,7 @@ use tokio::{
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use super::{BuildContext, BuildId, BuildMode, HotpatchModuleCache};
+use super::{BuildContext, BuildId, BuildMode, HotpatchModuleCache, TipObjects};
 
 /// How many hot-patches to apply between sweeps of leftover rustc `save-temps` byproducts.
 ///
@@ -116,6 +116,25 @@ pub(crate) struct AppBuilder {
     /// Each patch includes objects from ALL crates in this set.
     pub modified_crates: HashSet<String>,
 
+    /// Workspace crates that a patch replayed out of place, because the interface gate
+    /// classified their edits as body-only. The cargo target directory keeps the rlib that the
+    /// dependents compiled against. Each patch links the out-of-place rlib instead.
+    pub out_of_place_crates: HashSet<String>,
+
+    /// Crates with an interface change that no successful patch has applied yet. A failed
+    /// patch keeps them here, so that the next patch still replays their dependents.
+    pub pending_interface_changes: HashSet<String>,
+
+    /// The out-of-place crates with an additive change since the fat build. See
+    /// `BuildMode::Thin::additive_crates`.
+    pub additive_crates: HashSet<String>,
+
+    /// The artifacts of the last thin build that compiled the tip. A patch that does not change
+    /// the tip and replays nothing in place links the tip objects of this build again. The
+    /// builder clears it when a patch needs a fresh tip compile, so that a failed patch cannot
+    /// leave stale objects in the cache.
+    pub last_thin_artifacts: Option<BuildArtifacts>,
+
     /// The build profiling spans for us to generate a flamegraph from.
     pub profile_spans: Vec<BuildPhaseProfile>,
 }
@@ -174,6 +193,10 @@ impl AppBuilder {
             artifacts: None,
             pid: None,
             modified_crates: HashSet::new(),
+            out_of_place_crates: HashSet::new(),
+            pending_interface_changes: HashSet::new(),
+            additive_crates: HashSet::new(),
+            last_thin_artifacts: None,
             profile_spans: Vec::new(),
         })
     }
@@ -209,6 +232,7 @@ impl AppBuilder {
                 self.build_task = tokio::task::spawn(std::future::pending());
                 match bundle {
                     Ok(Ok(bundle)) => BuilderUpdate::BuildReady { bundle },
+                    Ok(Err(err)) if err.downcast_ref::<super::link::NothingToPatch>().is_some() => BuilderUpdate::NothingToPatch,
                     Ok(Err(err)) => BuilderUpdate::BuildFailed { err },
                     Err(err) => BuilderUpdate::BuildFailed { err: anyhow::anyhow!("Build panicked! {err:#?}") },
                 }
@@ -323,15 +347,55 @@ impl AppBuilder {
                 self.bundling_progress = 1.0;
                 self.stage = BuildStage::Success;
 
+                // The patch applied every pending interface change. A fallback inside the
+                // patch can promote out-of-place crates to the in-place cascade.
+                self.pending_interface_changes.clear();
+                for crate_name in &bundle.replayed_in_place {
+                    self.modified_crates.insert(crate_name.clone());
+                    self.out_of_place_crates.remove(crate_name);
+                    self.additive_crates.remove(crate_name);
+                }
+
+                if let BuildMode::Thin {
+                    verify_skipped,
+                    workspace_rustc_args,
+                    ..
+                } = &bundle.mode
+                {
+                    self.last_thin_artifacts = Some(bundle.clone());
+
+                    if *verify_skipped && !self.out_of_place_crates.is_empty() {
+                        let request = self.build.clone();
+                        let args = workspace_rustc_args.clone();
+                        let out_of_place = self.out_of_place_crates.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) =
+                                request.verify_skipped_dependents(args, out_of_place).await
+                            {
+                                tracing::warn!(
+                                    "The verify pass of the skipped dependents failed: {err:#}"
+                                );
+                            }
+                        });
+                    }
+                }
+
                 self.bundle_end = Some(SystemTime::now());
                 if self.compile_end.is_none() {
                     self.compiled_crates = self.expected_crates;
                     self.compile_end = Some(SystemTime::now());
                 }
             }
-            BuilderUpdate::BuildFailed { .. } => {
+            BuilderUpdate::BuildFailed { err } => {
+                tracing::error!("Build failed: {}", err);
                 tracing::debug!("Setting builder to failed state");
                 self.stage = BuildStage::Failed;
+            }
+            BuilderUpdate::NothingToPatch => {
+                tracing::info!("No function changed since the last patch. The app keeps the last patch.");
+                // The app runs the code of the source files, so the build is complete.
+                self.stage = BuildStage::Success;
+                self.bundle_end = Some(SystemTime::now());
             }
             BuilderUpdate::ProfilePhase { profile } => {
                 // Collapse consecutive entries with the same label so e.g. per-crate "Compiling"
@@ -372,6 +436,9 @@ impl AppBuilder {
         &mut self,
         changed_files: Vec<PathBuf>,
         changed_crates: Vec<String>,
+        interface_changed_crates: HashSet<String>,
+        additive_changed_crates: HashSet<String>,
+        verify_skipped: bool,
         build_id: BuildId,
     ) {
         // We need the rustc args from the original build to pass to the new build
@@ -415,29 +482,76 @@ impl AppBuilder {
         // patch (starting from changed_crates + cascade). That serves a different purpose — it only
         // compiles what changed now, not everything ever modified. Both use workspace_dependents_of
         // for the BFS, so they stay in sync automatically.
-        let tip_crate_name = self.build.main_target.replace('-', "_");
+        // Track the tip by *package* name — that's the identity used by the file→crate
+        // mapping and the workspace dependents graph (the bin target name can differ).
+        let tip_crate_name = self.build.tip_package_name();
         self.modified_crates.insert(tip_crate_name.clone());
 
-        // Add changed crates and their transitive workspace dependents (cascade).
-        let mut to_visit: Vec<String> = changed_crates.clone();
+        // The interface gate. A crate with a body-only edit replays alone, out of place. A crate
+        // with an interface change replays in place, with every workspace crate that depends on
+        // it. The runner decides which crates count as interface-changed; with "skip dependents"
+        // off it passes every changed crate.
+        let mut interface_changed: HashSet<String> = interface_changed_crates;
+        interface_changed.extend(self.pending_interface_changes.iter().cloned());
+        self.pending_interface_changes = interface_changed.clone();
+
+        // Add the interface-changed crates and their transitive workspace dependents (cascade).
+        let mut replay_in_place: HashSet<String> = HashSet::new();
+        let mut to_visit: Vec<String> = interface_changed.iter().cloned().collect();
         let mut visited = HashSet::new();
         while let Some(c) = to_visit.pop() {
             if !visited.insert(c.clone()) {
                 continue;
             }
             self.modified_crates.insert(c.clone());
+            if c != tip_crate_name {
+                replay_in_place.insert(c.clone());
+            }
             for dep in self.build.workspace_dependents_of(&c) {
                 if dep != tip_crate_name && !visited.contains(&dep) {
                     to_visit.push(dep);
                 }
             }
         }
+        for c in &replay_in_place {
+            self.out_of_place_crates.remove(c);
+            self.additive_crates.remove(c);
+        }
+
+        // Every other changed crate replays out of place.
+        let replay_out_of_place: HashSet<String> = changed_crates
+            .iter()
+            .filter(|c| **c != tip_crate_name && !replay_in_place.contains(*c))
+            .cloned()
+            .collect();
+        self.out_of_place_crates
+            .extend(replay_out_of_place.iter().cloned());
+        self.additive_crates.extend(
+            additive_changed_crates
+                .into_iter()
+                .filter(|c| replay_out_of_place.contains(c)),
+        );
 
         tracing::debug!(
-            "Patch rebuild: changed_crates={:?}, modified_crates={:?}",
+            "Patch rebuild: changed_crates={:?}, interface_changed={:?}, replay_in_place={:?}, \
+             replay_out_of_place={:?}, modified_crates={:?}, out_of_place_crates={:?}, \
+             additive_crates={:?}",
             changed_crates,
+            interface_changed,
+            replay_in_place,
+            replay_out_of_place,
             self.modified_crates,
+            self.out_of_place_crates,
+            self.additive_crates,
         );
+
+        // A tip edit or an in-place replay needs a fresh tip compile. Drop the cached tip
+        // objects now, so that a patch that fails after this point cannot reuse them.
+        let tip_changed = changed_crates.iter().any(|name| *name == tip_crate_name);
+        if tip_changed || !replay_in_place.is_empty() {
+            self.last_thin_artifacts = None;
+        }
+        let previous_tip = self.last_thin_artifacts.as_ref().map(TipObjects::from);
 
         // Abort all the ongoing builds, cleaning up any loose artifacts and waiting to cleanly exit
         self.abort_all(BuildStage::Restarting);
@@ -450,6 +564,12 @@ impl AppBuilder {
                 BuildMode::Thin {
                     changed_files,
                     modified_crates: self.modified_crates.clone(),
+                    replay_in_place,
+                    replay_out_of_place,
+                    out_of_place_crates: self.out_of_place_crates.clone(),
+                    additive_crates: self.additive_crates.clone(),
+                    previous_tip,
+                    verify_skipped,
                     workspace_rustc_args: artifacts.workspace_rustc,
                     aslr_reference,
                     cache,
@@ -469,6 +589,10 @@ impl AppBuilder {
 
         // A full rebuild resets all accumulated hotpatch state — the fat binary is a clean baseline.
         self.modified_crates.clear();
+        self.out_of_place_crates.clear();
+        self.pending_interface_changes.clear();
+        self.additive_crates.clear();
+        self.last_thin_artifacts = None;
         self.profile_spans.clear();
         self.build_task = tokio::spawn({
             let request = self.build.clone();
@@ -478,6 +602,14 @@ impl AppBuilder {
                 request.build(ctx).await
             }
         });
+    }
+
+    /// Stop the build that runs now. The builder then has no build and no artifacts until the
+    /// next call of `start_rebuild`.
+    pub(crate) fn abort_build(&mut self) {
+        self.abort_all(BuildStage::Aborted);
+        // `wait` must not report the stopped task as a failed build.
+        self.build_task = tokio::spawn(std::future::pending());
     }
 
     /// Shutdown the current build process
@@ -551,6 +683,10 @@ impl AppBuilder {
                     }
 
                     return Err(err);
+                }
+                // Only a thin build of `dx serve` can find nothing to patch.
+                BuilderUpdate::NothingToPatch => {
+                    return Err(anyhow::anyhow!(super::link::NothingToPatch));
                 }
                 BuilderUpdate::ProfilePhase { .. } => {}
                 BuilderUpdate::DepInfoDiscovered { .. } => {}
@@ -868,7 +1004,9 @@ impl AppBuilder {
 
         tracing::debug!("Patching {} -> {}", original.display(), new.display());
 
-        let mut jump_table = self.build.create_jump_table(&new, cache)?;
+        let mut jump_table =
+            self.build
+                .create_jump_table(&new, cache, res.patch_definitions.as_ref())?;
 
         // If it's android, we need to copy the assets to the device and then change the location of the patch
         if self.build.bundle == BundleFormat::Android {

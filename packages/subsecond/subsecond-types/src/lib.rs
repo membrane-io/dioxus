@@ -5,6 +5,16 @@ use std::{
     path::PathBuf,
 };
 
+/// See `JumpTable::earlier_patches`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct PreviousPatch {
+    /// The `lib` of an earlier jump table. A tab that did not apply that patch, because the
+    /// page loaded after it, skips the repoint.
+    pub lib: PathBuf,
+    /// `(slot in the region of the earlier patch, new ifunc index)`.
+    pub repoint: Vec<(u64, u64)>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct JumpTable {
     /// The dylib containing the patch. This should be a valid path so you can just pass it to LibLoading
@@ -45,6 +55,12 @@ pub struct JumpTable {
     /// for the ifuncs in the ifunc table
     pub ifunc_count: u64,
 
+    /// (wasm only) The DWARF sidecar of `lib`, when dx moved the DWARF of the patch out of the
+    /// served bytes. The runtime fetches it after the patch runs and attaches it to the patch
+    /// module through `wasmStackTrace`, so that stack traces and the DWARF inspector read it.
+    #[serde(default)]
+    pub dwarf_sidecar: Option<PathBuf>,
+
     /// (wasm only) Pairs of `(old_ifunc_index, new_ifunc_index)` whose old/new functions have
     /// identical wasm signatures and are therefore safe to overwrite in place in the indirect
     /// function table after the patch is instantiated.
@@ -58,6 +74,28 @@ pub struct JumpTable {
     /// sites. New indices are pre-rebase (the runtime adds `__table_base`).
     #[serde(default)]
     pub ifunc_repoint: Vec<(u64, u64)>,
+
+    /// (wasm only) The earlier patches of the session that define a function of this patch,
+    /// with the pairs `(slot in the region of that patch, new ifunc index)` whose functions
+    /// have the same signature. The vtables and the function pointers in the data of an
+    /// earlier patch point into its region. The runtime repoints those slots, and every other
+    /// slot of an earlier region that holds a replaced function. New indices are pre-rebase,
+    /// like `ifunc_repoint`.
+    #[serde(default)]
+    pub earlier_patches: Vec<PreviousPatch>,
+
+    /// (wasm only) The `lib` of the patch that this patch builds on. This patch defines only
+    /// the functions that changed since that patch, and it calls the other functions of the
+    /// earlier patches through the base slots. A tab that did not apply that patch as its last
+    /// patch must not apply this one. `None` means that the patch defines every function that
+    /// differs from the base, so any tab can apply it.
+    #[serde(default)]
+    pub builds_on: Option<PathBuf>,
+
+    /// (wasm only) The `lib` of each earlier patch whose functions this patch replaced
+    /// completely. The runtime tells the stack trace code that those modules are old.
+    #[serde(default)]
+    pub retired: Vec<PathBuf>,
 
     /// (wasm only) Values the runtime must supply for the patch's dynamic-linking imports at
     /// instantiate time. When present, the CLI served the patch *without* rewriting it (no walrus
@@ -76,6 +114,13 @@ pub struct JumpTable {
     /// (older CLI, non-wasm, or wasm-bindgen dropped the export), preserving prior behavior.
     #[serde(default)]
     pub base_id: Option<i32>,
+
+    /// The structs, the enums and the unions whose definition in the files of the patch
+    /// differs from the fat build, as "struct a::B". The data that the app made before the
+    /// patch keeps the old layout, and the patched code reads that data with the new layout.
+    /// A crash after such a patch is probably the result.
+    #[serde(default)]
+    pub layout_changes: Vec<String>,
 }
 
 /// Host-supplied values for a side-module patch's dynamic-linking imports.

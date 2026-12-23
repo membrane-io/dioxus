@@ -185,7 +185,7 @@ impl WebServer {
                 }
                 Some((idx, message)) = new_message.next() => {
                     match message {
-                        Some(Ok(msg)) => return ServeUpdate::WsMessage { msg, bundle: BundleFormat::Web },
+                        Some(Ok(msg)) => return ServeUpdate::WsMessage { msg, bundle: BundleFormat::Web, socket: idx },
                         _ => {
                             drop(new_message);
                             _ = self.hot_reload_sockets.remove(idx);
@@ -199,7 +199,7 @@ impl WebServer {
     pub(crate) async fn shutdown(&mut self) {
         self.send_shutdown().await;
         for mut socket in self.hot_reload_sockets.drain(..) {
-            _ = socket.socket.send(Message::Close(None)).await;
+            _ = send_message(&mut socket.socket, Message::Close(None)).await;
         }
     }
 
@@ -299,7 +299,9 @@ impl WebServer {
             BuilderUpdate::BuildFailed { err } => {
                 let mut errors = self.build_errors.clone();
                 if errors.is_empty() {
-                    let error = err.to_string();
+                    // The alternate format adds the causes, for example the linker output under
+                    // the marker of a failed patch link.
+                    let error = format!("{err:#}");
                     errors.push(DevserverBuildError {
                         message: error.clone(),
                         rendered: error,
@@ -316,6 +318,12 @@ impl WebServer {
                 });
                 self.send_reload_failed(errors).await;
                 self.send_build_status().await;
+            }
+            // The app runs the code of the source files. An earlier error does not apply now.
+            BuilderUpdate::NothingToPatch => {
+                self.send_devserver_message_to_all(DevserverMsg::HotPatchUnchanged)
+                    .await;
+                self.set_ready().await;
             }
             BuilderUpdate::StdoutReceived { .. } => {}
             BuilderUpdate::StderrReceived { .. } => {}
@@ -345,9 +353,7 @@ impl WebServer {
         let mut i = 0;
         while i < self.hot_reload_sockets.len() {
             let socket = &mut self.hot_reload_sockets[i];
-            if socket
-                .socket
-                .send(Message::Text(msg.clone().into()))
+            if send_message(&mut socket.socket, Message::Text(msg.clone().into()))
                 .await
                 .is_err()
             {
@@ -374,9 +380,44 @@ impl WebServer {
         let Some(socket) = self.hot_reload_sockets.last_mut() else {
             return;
         };
-        if socket.socket.send(Message::Text(msg.into())).await.is_err() {
+        if send_message(&mut socket.socket, Message::Text(msg.into()))
+            .await
+            .is_err()
+        {
             self.hot_reload_sockets.pop();
         }
+    }
+
+    /// Send `reload` to the socket at `index` only, see `ServeUpdate::WsMessage`. Returns
+    /// false when the send failed. The function then removes the socket, and each later index
+    /// names another socket.
+    pub(crate) async fn send_hotreload_to(&mut self, index: usize, reload: HotReloadMsg) -> bool {
+        if reload.is_empty() {
+            return true;
+        }
+
+        let msg = DevserverMsg::HotReload(reload);
+        let msg = serde_json::to_string(&msg).unwrap();
+
+        let Some(socket) = self.hot_reload_sockets.get_mut(index) else {
+            return false;
+        };
+        if send_message(&mut socket.socket, Message::Text(msg.into()))
+            .await
+            .is_err()
+        {
+            self.hot_reload_sockets.remove(index);
+            return false;
+        }
+        true
+    }
+
+    /// The build of the socket at `index`, see `ServeUpdate::WsMessage`.
+    pub(crate) fn socket_build(&self, index: usize) -> BuildId {
+        self.hot_reload_sockets
+            .get(index)
+            .and_then(|socket| socket.build_id)
+            .unwrap_or(BuildId::PRIMARY)
     }
 
     pub(crate) async fn send_patch(
@@ -404,6 +445,15 @@ impl WebServer {
             .await;
     }
 
+    /// Tells all clients that a full rebuild starts after `delay` without file changes.
+    pub(crate) async fn send_rebuild_scheduled(&mut self, reason: String, delay: Duration) {
+        self.send_devserver_message_to_all(DevserverMsg::FullRebuildScheduled {
+            reason,
+            delay_ms: delay.as_millis() as u64,
+        })
+        .await;
+    }
+
     /// Tells all clients that a full rebuild has started.
     pub(crate) async fn send_reload_start(&mut self) {
         self.send_devserver_message_to_all(DevserverMsg::FullReloadStart)
@@ -429,13 +479,21 @@ impl WebServer {
             .await;
     }
 
-    /// Sends a devserver message to all connected clients.
+    /// Sends a devserver message to all connected clients. Removes each client that does not
+    /// accept the message.
     async fn send_devserver_message_to_all(&mut self, msg: DevserverMsg) {
-        for socket in self.hot_reload_sockets.iter_mut() {
-            _ = socket
-                .socket
-                .send(Message::Text(serde_json::to_string(&msg).unwrap().into()))
-                .await;
+        let msg = serde_json::to_string(&msg).unwrap();
+        let mut i = 0;
+        while i < self.hot_reload_sockets.len() {
+            let socket = &mut self.hot_reload_sockets[i];
+            if send_message(&mut socket.socket, Message::Text(msg.clone().into()))
+                .await
+                .is_err()
+            {
+                self.hot_reload_sockets.remove(i);
+            } else {
+                i += 1;
+            }
         }
     }
 
@@ -915,8 +973,28 @@ impl SharedStatus {
         self.0.read().unwrap().clone()
     }
 
-    async fn send_to(&self, socket: &mut WebSocket) -> Result<(), axum::Error> {
+    async fn send_to(&self, socket: &mut WebSocket) -> anyhow::Result<()> {
         let msg = serde_json::to_string(&self.get()).unwrap();
-        socket.send(Message::Text(msg.into())).await
+        send_message(socket, Message::Text(msg.into())).await
+    }
+}
+
+/// The longest time that dx waits for one websocket send.
+///
+/// The main loop of dx waits for each send. A client that does not read its socket fills the
+/// buffers, and a send without a time limit then stops dx completely. The Vite proxy causes this
+/// case: when a page closes its socket, Vite half-closes the socket to dx and does not read it
+/// again.
+const SEND_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Send `msg` on `socket`. Returns an error when the send fails or does not complete in
+/// [`SEND_TIMEOUT`]. The caller must then remove the client.
+async fn send_message(socket: &mut WebSocket, msg: Message) -> anyhow::Result<()> {
+    match tokio::time::timeout(SEND_TIMEOUT, socket.send(msg)).await {
+        Ok(result) => Ok(result?),
+        Err(_) => bail!(
+            "the client did not read its socket for {}s",
+            SEND_TIMEOUT.as_secs()
+        ),
     }
 }

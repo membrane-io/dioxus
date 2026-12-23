@@ -161,6 +161,7 @@ impl RunArgs {
                         }
                         BuilderUpdate::ProfilePhase { .. } => {}
                         BuilderUpdate::DepInfoDiscovered { .. } => {}
+                        BuilderUpdate::NothingToPatch => {}
                     }
                 }
                 ServeUpdate::Exit { .. } => break,
@@ -169,7 +170,9 @@ impl RunArgs {
                 ServeUpdate::FilesChanged { .. } => {}
                 ServeUpdate::OpenApp => {}
                 ServeUpdate::RequestRebuild => {}
+                ServeUpdate::AutoRebuildDue => {}
                 ServeUpdate::CycleHotreloadMode => {}
+                ServeUpdate::ToggleSkipDependents => {}
                 ServeUpdate::OpenDebugger { .. } => {}
                 ServeUpdate::Redraw => {}
                 ServeUpdate::TracingLog { .. } => {}

@@ -263,6 +263,7 @@ pub(crate) struct BuildRequest {
     pub(crate) wasm_split: bool,
     pub(crate) debug_symbols: bool,
     pub(crate) keep_names: bool,
+    pub(crate) dwarf_sidecar: bool,
     pub(crate) inject_loading_scripts: bool,
     pub(crate) custom_linker: Option<PathBuf>,
     pub(crate) base_path: Option<String>,
@@ -313,9 +314,56 @@ pub enum BuildMode {
         /// Cumulative set of all workspace crates modified since the fat build.
         modified_crates: HashSet<String>,
 
+        /// Crates that this patch replays in place, into the cargo target directory: the crates
+        /// with an interface change and their workspace dependents.
+        replay_in_place: HashSet<String>,
+
+        /// Crates that this patch replays out of place, because their edit is body-only.
+        replay_out_of_place: HashSet<String>,
+
+        /// Every crate whose latest rlib lives out of place. The patch links these rlibs instead
+        /// of the ones in the cargo target directory.
+        out_of_place_crates: HashSet<String>,
+
+        /// The out-of-place crates with an additive change since the fat build: a new item
+        /// that the old metadata in the cargo target directory does not hold. A compile error
+        /// in the tip or in a replay can come from a use of such an item, so the build retries
+        /// with the cascade of these crates.
+        additive_crates: HashSet<String>,
+
+        /// The tip objects of the previous patch. The builder sets this when the tip did not
+        /// change since that patch. The thin build links these objects instead of a new tip
+        /// compile, unless a crate replays in place.
+        previous_tip: Option<TipObjects>,
+
+        /// When true, the builder compiles the skipped dependents in the background after the
+        /// patch and compares their objects. See `BuildRequest::verify_skipped_dependents`.
+        verify_skipped: bool,
+
         /// Cache of initial binary parsing which speeds up stub creation
         cache: Arc<HotpatchModuleCache>,
     },
+}
+
+/// The outputs of a tip compile that a later patch can link again.
+///
+/// The thin build moves the `.rcgu.o` files of the tip into `hotpatch_tip_dir` after the link,
+/// and `link_args` names them at that location.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TipObjects {
+    pub(crate) exe: PathBuf,
+    pub(crate) link_args: Vec<String>,
+    pub(crate) depinfo: RustcDepInfo,
+}
+
+impl From<&BuildArtifacts> for TipObjects {
+    fn from(artifacts: &BuildArtifacts) -> Self {
+        Self {
+            exe: artifacts.exe.clone(),
+            link_args: artifacts.workspace_rustc.link_args.clone(),
+            depinfo: artifacts.depinfo.clone(),
+        }
+    }
 }
 
 /// The end result of a build.
@@ -336,6 +384,13 @@ pub struct BuildArtifacts {
     pub(crate) patch_cache: Option<Arc<HotpatchModuleCache>>,
     pub(crate) depinfo: RustcDepInfo,
     pub(crate) build_id: BuildId,
+
+    /// The workspace crates that a thin build replayed in place. The builder adds them to its
+    /// cumulative set, so that a fallback inside the patch is not lost.
+    pub(crate) replayed_in_place: HashSet<String>,
+
+    /// The functions that a wasm patch defines, from the link step. See `PatchDefinitions`.
+    pub(crate) patch_definitions: Option<crate::build::patch::PatchDefinitions>,
 }
 
 impl BuildRequest {
@@ -916,6 +971,7 @@ impl BuildRequest {
             wasm_split: args.wasm_split,
             debug_symbols: args.debug_symbols,
             keep_names: args.keep_names,
+            dwarf_sidecar: args.dwarf_sidecar,
             inject_loading_scripts: args.inject_loading_scripts,
             apple_entitlements: args.apple_entitlements.clone(),
             apple_team_id: args.apple_team_id.clone(),
@@ -1211,6 +1267,8 @@ impl BuildRequest {
             root_dir: self.root_dir(),
             patch_cache: None,
             build_id: ctx.build_id,
+            replayed_in_place: HashSet::new(),
+            patch_definitions: None,
         })
     }
 
@@ -1900,6 +1958,28 @@ impl BuildRequest {
         cargo_args
     }
 
+    /// The RUSTFLAGS of a build: the flags of the cargo config, and the flags that dx adds
+    /// for the build mode.
+    ///
+    /// A fat build for hot-patching compiles every wasm crate as PIC. A patch links the
+    /// rlibs of the workspace crates between the tip and a changed crate, without a new
+    /// compile of those crates, and the linker accepts only PIC objects in a PIE patch. The
+    /// tip also keeps its incremental cache between the fat compile and the thin compile,
+    /// because both use the same relocation model.
+    ///
+    /// The scope of the captured rustc args hashes these flags too. Cargo puts the flags
+    /// into the metadata hash of every crate, so a build with other flags writes other
+    /// rlibs. A captured args file from a build with other flags names an rlib that the
+    /// fat build did not link, and cargo does not compile the crate again when it finds the
+    /// rlib of the current flags fresh. The scope keeps such args out of the patch link.
+    pub(crate) fn build_rustflags(&self, build_mode: &BuildMode) -> cargo_config2::Flags {
+        let mut rust_flags = self.rustflags.clone();
+        if matches!(build_mode, BuildMode::Fat) && self.is_wasm_or_wasi() {
+            rust_flags.flags.push("-Crelocation-model=pic".to_string());
+        }
+        rust_flags
+    }
+
     pub(crate) fn cargo_build_env_vars(
         &self,
         build_mode: &BuildMode,
@@ -1927,8 +2007,7 @@ impl BuildRequest {
             ));
         }
 
-        // Assemble the rustflags by peering into the `.cargo/config.toml` file
-        let rust_flags = self.rustflags.clone();
+        let rust_flags = self.build_rustflags(build_mode);
 
         // Set the rust flags for the build if they're not empty.
         if !rust_flags.flags.is_empty() {
@@ -2324,7 +2403,9 @@ impl BuildRequest {
                 }
                 _ => artifacts.exe.to_path_buf(),
             };
+            let started = std::time::Instant::now();
             let hotpatch_module_cache = HotpatchModuleCache::new(&patch_exe, &self.triple)?;
+            tracing::debug!("Created the patch cache in {:?}", started.elapsed());
             artifacts.patch_cache = Some(Arc::new(hotpatch_module_cache));
 
             // The unstripped sibling is only needed by the cache; remove it now to
@@ -2337,6 +2418,31 @@ impl BuildRequest {
             }
         }
 
+        Ok(())
+    }
+
+    /// Move the tip objects of the fat build into `hotpatch_base_tip_dir`, and clear the base
+    /// rlibs of the previous fat build.
+    pub(crate) fn keep_base_tip_objects(&self, objects: &[PathBuf]) -> Result<()> {
+        let base_dir = self.platform_dir().join("hotpatch-base");
+        if base_dir.exists() {
+            std::fs::remove_dir_all(&base_dir)?;
+        }
+        let dir = self.hotpatch_base_tip_dir();
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+        for object in objects {
+            let Some(file_name) = object.file_name() else {
+                continue;
+            };
+            if object.exists() {
+                std::fs::rename(object, dir.join(file_name)).with_context(|| {
+                    format!("Could not keep the base tip object '{}'", object.display())
+                })?;
+            }
+        }
         Ok(())
     }
 
@@ -2551,7 +2657,7 @@ impl BuildRequest {
     /// symbolicator resolves names from DWARF, not this section), but keeping it lets tools like
     /// `console_error_panic_hook` print readable backtraces without a browser extension.
     pub(crate) fn keep_wasm_names(&self) -> bool {
-        self.keep_names || self.config.web.wasm_opt.keep_names
+        self.keep_names || self.config.web.wasm_opt.keep_names || self.dwarf_sidecar
     }
 
     pub(crate) fn root_dir(&self) -> PathBuf {
@@ -2584,6 +2690,32 @@ impl BuildRequest {
             .join(&self.main_target)
             .join(if self.release { "release" } else { "debug" })
             .join(self.bundle.build_folder_name())
+    }
+
+    /// The directory that holds the rlib of a workspace crate that a patch replayed out of place.
+    pub(crate) fn hotpatch_replay_dir(&self, crate_name: &str) -> PathBuf {
+        self.platform_dir().join("hotpatch-replay").join(crate_name)
+    }
+
+    /// The directory that holds the tip objects of the last patch, for the next patch to link.
+    pub(crate) fn hotpatch_tip_dir(&self) -> PathBuf {
+        self.platform_dir().join("hotpatch-tip")
+    }
+
+    /// The directory that holds the rlib of the fat build of a workspace crate that a patch
+    /// replayed in place. See `changed_functions_since_base`.
+    pub(crate) fn hotpatch_base_dir(&self, crate_name: &str) -> PathBuf {
+        self.platform_dir().join("hotpatch-base").join(crate_name)
+    }
+
+    /// The directory that holds the tip objects of the fat build.
+    pub(crate) fn hotpatch_base_tip_dir(&self) -> PathBuf {
+        self.platform_dir().join("hotpatch-base-tip")
+    }
+
+    /// The directory of one verify pass. See `verify_skipped_dependents`.
+    pub(crate) fn hotpatch_verify_dir(&self, pass: &str) -> PathBuf {
+        self.platform_dir().join("hotpatch-verify").join(pass)
     }
 
     pub(crate) fn platform_exe_name(&self) -> String {
@@ -2639,6 +2771,16 @@ impl BuildRequest {
     /// The crate name that rustc uses for the tip crate (hyphens replaced with underscores).
     pub(crate) fn tip_crate_name(&self) -> String {
         self.main_target.replace('-', "_")
+    }
+
+    /// The workspace package name of the tip crate (hyphens replaced with underscores).
+    ///
+    /// This can differ from `tip_crate_name()` when the binary target is named differently
+    /// than its package (e.g. package `browser` with `[[bin]] name = "blitz"`). Use this for
+    /// workspace-graph lookups (which are keyed by package name) and `tip_crate_name()` for
+    /// rustc `--crate-name` keys like `{name}.bin`.
+    pub(crate) fn tip_package_name(&self) -> String {
+        self.package().name.replace('-', "_")
     }
 
     /// Stderr captured from the linker during the last build. Written by the linker
@@ -2723,9 +2865,16 @@ impl BuildRequest {
         self.crate_target.kind[0].clone()
     }
 
+    /// The application name. PascalCase version of the crate name by default.
+    /// May be overridden using [`ApplicationConfig::name`][crate::ApplicationConfig::name].
     pub(crate) fn bundled_app_name(&self) -> String {
         use convert_case::{Case, Casing};
-        self.executable_name().to_case(Case::Pascal)
+
+        self.config
+            .application
+            .name
+            .clone()
+            .unwrap_or_else(|| self.executable_name().to_case(Case::Pascal))
     }
 
     /// Get the crate version from Cargo.toml (e.g., "0.1.0")
@@ -2906,8 +3055,14 @@ impl BuildRequest {
     /// Find workspace crates that directly depend on the given crate.
     ///
     /// Returns underscore-normalized crate names of workspace members that have `crate_name`
-    /// as a dependency. Used for cascade detection — when a dep's public symbols change,
-    /// its dependents need recompilation too.
+    /// as a normal or a build dependency. Used for cascade detection — when a dep's public
+    /// symbols change, its dependents need recompilation too.
+    ///
+    /// This ignores a dev-dependency. Cargo builds a dev-dependency only for a test, an example
+    /// or a benchmark target, so such a crate never enters the binary that we patch. A dev edge
+    /// can also point backwards: crate A depends on B, and B dev-depends on A. Cargo accepts
+    /// that, but it makes a cycle here, and the replay sort in `workspace_hotpatch_replay_levels`
+    /// then fails with "Cycle in workspace dependency graph".
     pub(crate) fn workspace_dependents_of(&self, crate_name: &str) -> Vec<String> {
         let krates = &self.workspace.krates;
 
@@ -2942,11 +3097,20 @@ impl BuildRequest {
             .into_iter()
             .filter_map(|dep| {
                 let name = dep.krate.name.replace('-', "_");
-                if workspace_names.contains(&name) {
-                    Some(name)
-                } else {
-                    None
+                if !workspace_names.contains(&name) {
+                    return None;
                 }
+
+                // `direct_dependents` reports a crate once, and it keeps the first edge that it
+                // finds, which can be the dev edge. Read the kind from the dependent's manifest
+                // instead, so a crate that depends on the target both normally and for its tests
+                // still counts as a dependent.
+                let needs_target = dep.krate.dependencies.iter().any(|d| {
+                    d.name.replace('-', "_") == crate_name
+                        && d.kind != krates::cm::DependencyKind::Development
+                });
+
+                needs_target.then_some(name)
             })
             .collect()
     }
@@ -3155,7 +3319,7 @@ impl BuildRequest {
             })
             .collect();
 
-        let tip = self.tip_crate_name();
+        let tip = self.tip_package_name();
         let Some(tip_nid) = krates.workspace_members().find_map(|m| match m {
             krates::Node::Krate { id, krate, .. } if krate.name.replace('-', "_") == tip => {
                 krates.nid_for_kid(id)

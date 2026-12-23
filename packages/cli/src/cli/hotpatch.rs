@@ -86,6 +86,12 @@ impl HotpatchTip {
             workspace_rustc_args,
             changed_files: vec![],
             modified_crates: std::collections::HashSet::new(),
+            replay_in_place: std::collections::HashSet::new(),
+            replay_out_of_place: std::collections::HashSet::new(),
+            out_of_place_crates: std::collections::HashSet::new(),
+            additive_crates: std::collections::HashSet::new(),
+            previous_tip: None,
+            verify_skipped: false,
             aslr_reference: self.aslr_reference,
             cache: cache.clone(),
         };
@@ -94,9 +100,11 @@ impl HotpatchTip {
             .finish_build()
             .await?;
         let patch_exe = request.patch_exe(artifacts.time_start);
+        let jump_table =
+            request.create_jump_table(&patch_exe, &cache, artifacts.patch_definitions.as_ref())?;
 
         Ok(StructuredOutput::Hotpatch {
-            jump_table: request.create_jump_table(&patch_exe, &cache)?,
+            jump_table,
             artifacts: artifacts.into_structured_output(),
         })
     }
