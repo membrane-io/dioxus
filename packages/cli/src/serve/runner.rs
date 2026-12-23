@@ -1,4 +1,4 @@
-use super::{AppBuilder, ServeUpdate, WebServer};
+use super::{AppBuilder, ServeUpdate, WebServer, auto_rebuild::AutoRebuild};
 use crate::{
     BuildArtifacts, BuildId, BuildMode, BuildTargets, BuilderUpdate, BundleFormat,
     HotpatchModuleCache, InterfaceChange, Result, ServeArgs, TailwindCli, TraceSrc, Workspace,
@@ -92,6 +92,9 @@ pub(crate) struct AppServer {
 
     // File changes that arrived while a build was in progress, to be processed after build completes
     pub(crate) pending_file_changes: Vec<PathBuf>,
+
+    /// The full rebuild that dx starts by itself when an edit cannot get to the app as a patch.
+    pub(crate) auto_rebuild: AutoRebuild,
 
     // Field-aware snapshots of Cargo.toml / Dioxus.toml so we can diff edits against the last
     // known-good content rather than re-parsing from scratch each time. See
@@ -243,6 +246,7 @@ impl AppServer {
             server_args,
             client_args,
             pending_file_changes: Vec::new(),
+            auto_rebuild: AutoRebuild::default(),
             cargo_toml_snapshots: HashMap::new(),
             dioxus_toml_snapshots: HashMap::new(),
             target_args: stored_target_args,
@@ -323,8 +327,17 @@ impl AppServer {
         let client_wait = client.wait();
         let server_wait = OptionFuture::from(server.map(|s| s.wait()));
         let watcher_wait = self.watcher_rx.next();
+        let auto_rebuild_due = self.auto_rebuild.due();
+        let auto_rebuild_wait = async move {
+            match auto_rebuild_due {
+                Some(due) => tokio::time::sleep_until(due).await,
+                None => std::future::pending().await,
+            }
+        };
 
         tokio::select! {
+            _ = auto_rebuild_wait => ServeUpdate::AutoRebuildDue,
+
             // Wait for the client to finish
             client_update = client_wait => {
                 ServeUpdate::BuilderUpdate {
@@ -444,6 +457,10 @@ impl AppServer {
         // crate.
         let mut body_only_files: HashSet<PathBuf> = HashSet::new();
         let mut additive_files: HashSet<PathBuf> = HashSet::new();
+
+        // The crates outside the workspace that the edit changed. A thin build cannot compile
+        // them, so only a full rebuild applies the edit.
+        let mut non_workspace_edits: BTreeSet<String> = BTreeSet::new();
 
         // We attempt to hotreload rsx blocks without a full rebuild.
         //
@@ -579,11 +596,7 @@ impl AppServer {
                 // This assumes the two files are structured similarly. If they're not, we can't diff them
                 let Some(changed_rsx) = dioxus_rsx_hotreload::diff_rsx(&new_file, &old_file) else {
                     if let Some(krate) = &non_workspace_crate {
-                        tracing::info!(
-                            dx_src = ?TraceSrc::Dev,
-                            "Skipping hotpatch: change in non-workspace crate '{krate}' can't be patched — run a full rebuild to apply it ({})",
-                            local_path.display()
-                        );
+                        non_workspace_edits.insert(krate.clone());
                         continue;
                     }
                     needs_rust_rebuild = true;
@@ -616,11 +629,7 @@ impl AppServer {
                     // If no result is returned, we can't hotreload this file and need to keep the old file
                     let Some(results) = results else {
                         if let Some(krate) = &non_workspace_crate {
-                            tracing::info!(
-                                dx_src = ?TraceSrc::Dev,
-                                "Skipping hotpatch: change in non-workspace crate '{krate}' can't be patched — run a full rebuild to apply it ({})",
-                                local_path.display()
-                            );
+                            non_workspace_edits.insert(krate.clone());
                             break;
                         }
                         needs_rust_rebuild = true;
@@ -681,6 +690,21 @@ impl AppServer {
             needs_rust_rebuild = true
         }
 
+        if !non_workspace_edits.is_empty() {
+            let crates = non_workspace_edits
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.schedule_auto_rebuild(
+                format!(
+                    "the edit changes {crates}, which is not a workspace crate. A patch cannot contain it"
+                ),
+                server,
+            )
+            .await;
+            return;
+        }
+
         // todo - we need to distinguish between hotpatchable rebuilds and true full rebuilds.
         //        A full rebuild is required when the user modifies static initializers which we haven't wired up yet.
         if needs_rust_rebuild {
@@ -701,27 +725,49 @@ impl AppServer {
                 }
             }
 
+            // The scheduled full rebuild compiles this edit too. Each edit moves its start to the
+            // end of a new quiet period.
+            if let Some(reason) = self.auto_rebuild.pending_reason() {
+                let reason = reason.to_string();
+                self.schedule_auto_rebuild(reason, server).await;
+                return;
+            }
+
             match self.hotreload_mode {
                 // In hotpatch, we can only issue patches if the original build completed.
                 // `force_full_rebuild` is set when a Cargo.toml / Dioxus.toml change rewires the
                 // dependency graph or build inputs — patch_rebuild can't handle that, so we go
                 // through the fat-rebuild path even when patches are otherwise available.
+                // The full rebuild keeps the catch-up state (the patches and the applied
+                // hot-reload message) until the new bundle lands. See `full_rebuild`.
                 HotReloadMode::Hotpatch
                     if needs_deep_rebuild || !self.has_hotpatchable_builds() =>
                 {
-                    self.client.start_rebuild(BuildMode::Fat, BuildId::PRIMARY);
-                    if let Some(server) = self.server.as_mut() {
-                        server.start_rebuild(BuildMode::Fat, BuildId::SECONDARY);
-                    }
-                    // Keep the catch-up state (the patches and the applied hot-reload message)
-                    // until the new bundle lands. The devserver still serves the previous fat
-                    // binary for the whole rebuild, so a tab that opens now must receive the same
-                    // patches as the tabs that already run. `commit_rebuilt_artifact` drops them
-                    // when the new bundle replaces the old one.
-                    self.clear_cached_rsx();
-                    server.send_reload_start().await;
-                    // The build status tells a tab that opens now to wait for the new bundle.
-                    server.start_build().await;
+                    let reason = if needs_deep_rebuild {
+                        "the edit changes Cargo.toml or Dioxus.toml"
+                    } else if self.client.stage == BuildStage::Failed {
+                        "the last full build failed, so dx has no base build to patch"
+                    } else {
+                        "dx has no base build to patch"
+                    };
+                    self.schedule_auto_rebuild(reason.to_string(), server).await;
+                }
+
+                // A patch cannot change the layout of a type: the data that the app made before
+                // the patch keeps the old layout, and the patched code reads it with the new
+                // layout.
+                HotReloadMode::Hotpatch if !self.layout_changes.is_empty() => {
+                    let types = self
+                        .layout_changes
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.schedule_auto_rebuild(
+                        format!("the edit changes the layout of {types}"),
+                        server,
+                    )
+                    .await;
                 }
 
                 // Otherwise hotpatches go through patching system
@@ -973,6 +1019,7 @@ impl AppServer {
     /// Perform a full rebuild of the app, equivalent to `cargo rustc` from scratch with no incremental
     /// hot-patch engine integration.
     pub(crate) async fn full_rebuild(&mut self) {
+        self.auto_rebuild.cancel();
         let build_mode = self.initial_build_mode();
 
         self.client
@@ -984,6 +1031,62 @@ impl AppServer {
         // The patches and the applied hot-reload message stay until the new bundle lands. See
         // `commit_rebuilt_artifact`.
         self.clear_cached_rsx();
+    }
+
+    /// Schedule an automatic full rebuild after a quiet period without file changes. If a rebuild
+    /// waits already, move its start to the end of a new quiet period.
+    pub(crate) async fn schedule_auto_rebuild(&mut self, reason: String, server: &mut WebServer) {
+        let (quiet, new) = self.auto_rebuild.schedule(reason);
+        let reason = self
+            .auto_rebuild
+            .pending_reason()
+            .unwrap_or_default()
+            .to_string();
+        if new {
+            tracing::info!(
+                dx_src = ?TraceSrc::Dev,
+                "Full rebuild in {}s: {reason}. dx starts the rebuild after {}s without file changes.",
+                quiet.as_secs(),
+                quiet.as_secs(),
+            );
+        } else {
+            tracing::debug!(
+                dx_src = ?TraceSrc::Dev,
+                "A file changed. The full rebuild starts {}s after the last change.",
+                quiet.as_secs()
+            );
+        }
+        server.send_rebuild_scheduled(reason, quiet).await;
+    }
+
+    /// Start the automatic full rebuild at the end of its quiet period.
+    pub(crate) async fn start_auto_rebuild(&mut self, server: &mut WebServer) {
+        let Some(reason) = self.auto_rebuild.take_pending() else {
+            return;
+        };
+        tracing::info!(dx_src = ?TraceSrc::Dev, "Full rebuild: {reason}");
+        self.full_rebuild().await;
+        self.auto_rebuild.set_running(reason);
+        server.send_reload_start().await;
+        server.start_build().await;
+    }
+
+    /// Stop the automatic full rebuild that runs, because a file changed. The rebuild starts
+    /// again after a quiet period that is two times longer than the last one. Does nothing when
+    /// no automatic rebuild runs.
+    pub(crate) async fn interrupt_auto_rebuild(&mut self, server: &mut WebServer) {
+        let Some(reason) = self.auto_rebuild.interrupt() else {
+            return;
+        };
+        self.client.abort_build();
+        if let Some(s) = self.server.as_mut() {
+            s.abort_build();
+        }
+        tracing::info!(
+            dx_src = ?TraceSrc::Dev,
+            "A file changed during the automatic full rebuild. dx stops the rebuild."
+        );
+        self.schedule_auto_rebuild(reason, server).await;
     }
 
     /// Drop the catch-up state that belongs to the binary that this build replaces.

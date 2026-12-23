@@ -30,5 +30,6 @@ pub(crate) use context::*;
 pub(crate) use interface_gate::{
     InterfaceChange, changed_layouts, interface_change_in, names_in_child_modules,
 };
+pub(crate) use link::PatchLinkFailed;
 pub(crate) use patch::*;
 pub(crate) use request::*;

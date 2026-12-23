@@ -299,7 +299,9 @@ impl WebServer {
             BuilderUpdate::BuildFailed { err } => {
                 let mut errors = self.build_errors.clone();
                 if errors.is_empty() {
-                    let error = err.to_string();
+                    // The alternate format adds the causes, for example the linker output under
+                    // the marker of a failed patch link.
+                    let error = format!("{err:#}");
                     errors.push(DevserverBuildError {
                         message: error.clone(),
                         rendered: error,
@@ -437,6 +439,15 @@ impl WebServer {
     pub(crate) async fn send_patch_start(&mut self) {
         self.send_devserver_message_to_all(DevserverMsg::HotPatchStart)
             .await;
+    }
+
+    /// Tells all clients that a full rebuild starts after `delay` without file changes.
+    pub(crate) async fn send_rebuild_scheduled(&mut self, reason: String, delay: Duration) {
+        self.send_devserver_message_to_all(DevserverMsg::FullRebuildScheduled {
+            reason,
+            delay_ms: delay.as_millis() as u64,
+        })
+        .await;
     }
 
     /// Tells all clients that a full rebuild has started.

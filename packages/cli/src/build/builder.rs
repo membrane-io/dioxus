@@ -604,6 +604,14 @@ impl AppBuilder {
         });
     }
 
+    /// Stop the build that runs now. The builder then has no build and no artifacts until the
+    /// next call of `start_rebuild`.
+    pub(crate) fn abort_build(&mut self) {
+        self.abort_all(BuildStage::Aborted);
+        // `wait` must not report the stopped task as a failed build.
+        self.build_task = tokio::spawn(std::future::pending());
+    }
+
     /// Shutdown the current build process
     ///
     /// todo: might want to use a cancellation token here to allow cleaner shutdowns

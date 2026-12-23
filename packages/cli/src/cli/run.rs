@@ -170,6 +170,7 @@ impl RunArgs {
                 ServeUpdate::FilesChanged { .. } => {}
                 ServeUpdate::OpenApp => {}
                 ServeUpdate::RequestRebuild => {}
+                ServeUpdate::AutoRebuildDue => {}
                 ServeUpdate::CycleHotreloadMode => {}
                 ServeUpdate::ToggleSkipDependents => {}
                 ServeUpdate::OpenDebugger { .. } => {}

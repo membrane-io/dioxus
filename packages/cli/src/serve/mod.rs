@@ -1,11 +1,12 @@
 use crate::{
     AppBuilder, BuildId, BuildMode, BuilderUpdate, BundleFormat, Result, ServeArgs,
     TraceController,
-    build::PatchError,
+    build::{PatchError, PatchLinkFailed},
     styles::{GLOW_STYLE, LINK_STYLE},
 };
 
 mod ansi_buffer;
+mod auto_rebuild;
 mod output;
 mod proxy;
 mod proxy_ws;
@@ -97,7 +98,14 @@ pub(crate) async fn serve_all(args: ServeArgs, tracer: &TraceController) -> Resu
                     continue;
                 }
 
+                // The automatic rebuild that runs does not contain this change. dx stops it
+                // and schedules it again.
+                builder.interrupt_auto_rebuild(&mut devserver).await;
                 builder.handle_file_change(&files, &mut devserver).await;
+            }
+
+            ServeUpdate::AutoRebuildDue => {
+                builder.start_auto_rebuild(&mut devserver).await;
             }
 
             ServeUpdate::RequestRebuild => {
@@ -223,6 +231,21 @@ pub(crate) async fn serve_all(args: ServeArgs, tracer: &TraceController) -> Resu
                         if exit_on_error {
                             return Err(err);
                         }
+
+                        if id == BuildId::PRIMARY {
+                            builder.auto_rebuild.finished();
+                            // rustc accepted the edit, but the patch system failed after it. A
+                            // full rebuild applies the edit.
+                            if err.downcast_ref::<PatchLinkFailed>().is_some() {
+                                builder
+                                    .schedule_auto_rebuild(
+                                        "the thin build failed after rustc accepted the code"
+                                            .to_string(),
+                                        &mut devserver,
+                                    )
+                                    .await;
+                            }
+                        }
                     }
                     // The build is complete, so the file changes that arrived during the build
                     // can start the next build.
@@ -262,18 +285,13 @@ pub(crate) async fn serve_all(args: ServeArgs, tracer: &TraceController) -> Resu
                                         ERROR_STYLE = crate::styles::ERROR_STYLE,
                                     );
 
-                                    if let Some(patch_err) = err.downcast_ref::<PatchError>() {
-                                        tracing::info!(
-                                            "Starting a full rebuild, because the patch engine reported: {patch_err}"
-                                        );
-                                        builder.full_rebuild().await;
-                                        devserver.send_reload_start().await;
-                                        devserver.start_build().await;
-                                    } else {
-                                        tracing::warn!(
-                                            "The app keeps the last patch. Press `r` for a full rebuild."
-                                        );
-                                    }
+                                    let reason = match err.downcast_ref::<PatchError>() {
+                                        Some(patch_err) => {
+                                            format!("the patch engine reported: {patch_err}")
+                                        }
+                                        None => format!("the patch step failed: {err:#}"),
+                                    };
+                                    builder.schedule_auto_rebuild(reason, &mut devserver).await;
                                 }
                             }
                             BuildMode::Base | BuildMode::Fat => {
@@ -282,6 +300,9 @@ pub(crate) async fn serve_all(args: ServeArgs, tracer: &TraceController) -> Resu
                                 // any client can connect, because the new binary cannot accept
                                 // them.
                                 builder.commit_rebuilt_artifact(id);
+                                if id == BuildId::PRIMARY {
+                                    builder.auto_rebuild.finished();
+                                }
 
                                 _ = builder
                                     .open(&bundle, &mut devserver)

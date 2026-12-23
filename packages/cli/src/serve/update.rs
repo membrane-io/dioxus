@@ -35,6 +35,9 @@ pub(crate) enum ServeUpdate {
 
     RequestRebuild,
 
+    /// The quiet period of the scheduled automatic full rebuild ended.
+    AutoRebuildDue,
+
     CycleHotreloadMode,
 
     ToggleSkipDependents,

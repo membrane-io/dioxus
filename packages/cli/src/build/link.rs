@@ -51,6 +51,28 @@ impl std::fmt::Display for ReplayFailed {
     }
 }
 
+/// Marks an error of a rustc step of a thin build: the replay of a workspace crate or the
+/// compile of the tip. Such an error is usually a compile error in the edited code.
+#[derive(Debug)]
+struct CompileFailed;
+
+impl std::fmt::Display for CompileFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("rustc failed")
+    }
+}
+
+/// Marks a thin build that failed in a step other than rustc, for example the link of the patch.
+/// rustc accepted the edited code, so a full rebuild can usually apply the edit.
+#[derive(Debug)]
+pub(crate) struct PatchLinkFailed;
+
+impl std::fmt::Display for PatchLinkFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the thin build failed after rustc accepted the code")
+    }
+}
+
 /// Marks a thin build whose edit changed no function since the last build: the last patch, or
 /// the fat build before the first patch. A cascade compiles the same functions again, so the
 /// fallback of the interface gate must not retry it.
@@ -241,6 +263,25 @@ impl BuildRequest {
     /// We need to be careful about which linker we're interpreting too. Some are old, some are new,
     /// some are experimental, and each has their own syntax ie `-C, /C, --C, C=` which need to be handlded.
     pub async fn compile_workspace_hotpatch(&self, ctx: &BuildContext) -> Result<BuildArtifacts> {
+        // A failure in a step other than rustc is a failure of the patch system, not of the
+        // edited code. The serve loop then schedules a full rebuild.
+        self.compile_workspace_hotpatch_with_fallback(ctx)
+            .await
+            .map_err(|err| {
+                if err.downcast_ref::<CompileFailed>().is_some()
+                    || err.downcast_ref::<NothingToPatch>().is_some()
+                {
+                    err
+                } else {
+                    err.context(PatchLinkFailed)
+                }
+            })
+    }
+
+    async fn compile_workspace_hotpatch_with_fallback(
+        &self,
+        ctx: &BuildContext,
+    ) -> Result<BuildArtifacts> {
         let BuildMode::Thin {
             modified_crates,
             replay_in_place,
@@ -545,13 +586,17 @@ impl BuildRequest {
         let replay = async {
             self.replay_levels(ctx, &replay_levels, workspace_rustc_args, &replay_overrides)
                 .await
-                .map_err(|err| err.context(ReplayFailed))
+                .map_err(|err| err.context(ReplayFailed).context(CompileFailed))
         };
 
         // The tip compiles against the metadata in the cargo target directory. An in-place
         // replay changes that metadata, so the tip waits for the replay. An out-of-place replay
         // does not touch it, so the tip compiles at the same time as the replay.
-        let tip = self.compile_tip(ctx, previous_tip.filter(|_| replay_in_place.is_empty()));
+        let tip = async {
+            self.compile_tip(ctx, previous_tip.filter(|_| replay_in_place.is_empty()))
+                .await
+                .map_err(|err| err.context(CompileFailed))
+        };
         let tip = if replay_in_place.is_empty() {
             futures_util::future::try_join(replay, tip).await?.1
         } else {

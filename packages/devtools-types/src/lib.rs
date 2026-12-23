@@ -18,6 +18,11 @@ pub enum DevserverMsg {
     /// patch, and the devserver sends no patch.
     HotPatchUnchanged,
 
+    /// The devserver will start a full rebuild after `delay_ms` without file changes. Each file
+    /// change before the start makes the devserver send this message again with a new delay.
+    /// `reason` tells why the edit cannot get to the app as a patch.
+    FullRebuildScheduled { reason: String, delay_ms: u64 },
+
     /// The devserver is starting a full rebuild.
     FullReloadStart,
 
