@@ -199,7 +199,7 @@ impl WebServer {
     pub(crate) async fn shutdown(&mut self) {
         self.send_shutdown().await;
         for mut socket in self.hot_reload_sockets.drain(..) {
-            _ = socket.socket.send(Message::Close(None)).await;
+            _ = send_message(&mut socket.socket, Message::Close(None)).await;
         }
     }
 
@@ -353,9 +353,7 @@ impl WebServer {
         let mut i = 0;
         while i < self.hot_reload_sockets.len() {
             let socket = &mut self.hot_reload_sockets[i];
-            if socket
-                .socket
-                .send(Message::Text(msg.clone().into()))
+            if send_message(&mut socket.socket, Message::Text(msg.clone().into()))
                 .await
                 .is_err()
             {
@@ -382,7 +380,10 @@ impl WebServer {
         let Some(socket) = self.hot_reload_sockets.last_mut() else {
             return;
         };
-        if socket.socket.send(Message::Text(msg.into())).await.is_err() {
+        if send_message(&mut socket.socket, Message::Text(msg.into()))
+            .await
+            .is_err()
+        {
             self.hot_reload_sockets.pop();
         }
     }
@@ -401,7 +402,10 @@ impl WebServer {
         let Some(socket) = self.hot_reload_sockets.get_mut(index) else {
             return false;
         };
-        if socket.socket.send(Message::Text(msg.into())).await.is_err() {
+        if send_message(&mut socket.socket, Message::Text(msg.into()))
+            .await
+            .is_err()
+        {
             self.hot_reload_sockets.remove(index);
             return false;
         }
@@ -475,13 +479,21 @@ impl WebServer {
             .await;
     }
 
-    /// Sends a devserver message to all connected clients.
+    /// Sends a devserver message to all connected clients. Removes each client that does not
+    /// accept the message.
     async fn send_devserver_message_to_all(&mut self, msg: DevserverMsg) {
-        for socket in self.hot_reload_sockets.iter_mut() {
-            _ = socket
-                .socket
-                .send(Message::Text(serde_json::to_string(&msg).unwrap().into()))
-                .await;
+        let msg = serde_json::to_string(&msg).unwrap();
+        let mut i = 0;
+        while i < self.hot_reload_sockets.len() {
+            let socket = &mut self.hot_reload_sockets[i];
+            if send_message(&mut socket.socket, Message::Text(msg.clone().into()))
+                .await
+                .is_err()
+            {
+                self.hot_reload_sockets.remove(i);
+            } else {
+                i += 1;
+            }
         }
     }
 
@@ -961,8 +973,28 @@ impl SharedStatus {
         self.0.read().unwrap().clone()
     }
 
-    async fn send_to(&self, socket: &mut WebSocket) -> Result<(), axum::Error> {
+    async fn send_to(&self, socket: &mut WebSocket) -> anyhow::Result<()> {
         let msg = serde_json::to_string(&self.get()).unwrap();
-        socket.send(Message::Text(msg.into())).await
+        send_message(socket, Message::Text(msg.into())).await
+    }
+}
+
+/// The longest time that dx waits for one websocket send.
+///
+/// The main loop of dx waits for each send. A client that does not read its socket fills the
+/// buffers, and a send without a time limit then stops dx completely. The Vite proxy causes this
+/// case: when a page closes its socket, Vite half-closes the socket to dx and does not read it
+/// again.
+const SEND_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Send `msg` on `socket`. Returns an error when the send fails or does not complete in
+/// [`SEND_TIMEOUT`]. The caller must then remove the client.
+async fn send_message(socket: &mut WebSocket, msg: Message) -> anyhow::Result<()> {
+    match tokio::time::timeout(SEND_TIMEOUT, socket.send(msg)).await {
+        Ok(result) => Ok(result?),
+        Err(_) => bail!(
+            "the client did not read its socket for {}s",
+            SEND_TIMEOUT.as_secs()
+        ),
     }
 }
